@@ -103,10 +103,11 @@ border or beyond another part of the same ring; the two lines then cross,
 and between the crossings an area that two polygons covered is covered by
 neither, or a ring intersects itself.
 
-`simplifyOpenPath` (`consistent.go`) adds the test described by Saalfeld
-(1999): a chord within epsilon is accepted only if the closed region between
-the stretch and the chord contains no vertex of the source data other than
-the vertices of the stretch itself (`chordBlocked`). A rejected chord is
+`simplifyOpenPath` (`consistent.go`) adds a test to the stopping condition,
+after [Saalfeld (1999)](#references): a chord within epsilon is accepted only
+if the closed region between the stretch and the chord contains no vertex of
+the source data other than the vertices of the stretch itself
+(`chordBlocked`). A rejected chord is
 split at its furthest vertex, the same step Douglas-Peucker takes for a
 chord out of tolerance. The test runs against the source vertices, so the
 result does not depend on the order in which paths are simplified and both
@@ -127,6 +128,49 @@ on the same prepared source:
 | Crossing edge pairs in the output | 129 | 0 |
 | Uncovered regions (`checkcoverage`) | 17, 36,076 m² in total | 0 |
 | Rings restored to source | 64 | 54 |
+
+#### Differences from Saalfeld (1999)
+
+The paper assumes input that has been topologically edited and is free of
+inconsistencies, so that the nearest external point is some distance δ > 0
+from every line, and it assumes no ties among the candidate vertices. The
+timezone polygons come with no such guarantee.
+[timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder)
+assembles them from OpenStreetMap boundaries, one closed ring per zone and
+hole, and the pipeline model stores them as float32. The table lists what
+the simplifier receives on TBB 2026f and how each case is handled.
+
+| Property of the data | TBB 2026f | Handling |
+|---|---|---|
+| Every border is stored in both neighbouring rings | 8,293,004 ring vertices at 4,138,840 distinct coordinates | Shared chains are found by edge hash and simplified once. The test excludes the vertices of a stretch by coordinate and uses source vertices only, so both rings get the same answer. |
+| A vertex lies on a neighbour's edge without being a vertex there | 221 vertices | Inserted before the analysis (`snapVertices`), with a tolerance that follows the float32 spacing. |
+| Adjacent vertices are the same point within 1e-6° | not counted | Merged with one choice for all rings (`nearDuplicateVertices`). |
+| Areas no polygon covers, in the float32 data before snapping | 90 regions, 533,895 m² in total | None remain after the two steps above. |
+| Rings meet in one point without sharing an edge | 8 ring vertices | Fixed before simplification (`pinTouchingVertices`). |
+| Polygons overlap on purpose | 49 regions; upstream lists 26 zone pairs in `expectedZoneOverlaps.json` | The two borders are separate lines, in places a few metres apart, which is closer than epsilon. Each is tested against the source vertices of the other. |
+| Edges cross | 2 pairs | Left as they are. Simplification adds no crossing. |
+| A vertex lies exactly on a neighbour's straight border (the meridians that bound the ocean zones) | not counted | A vertex on the chord counts as a conflict, and the predicates are exact. |
+| Features are smaller than epsilon (building outlines used as enclaves) | 126 segments left unsimplified, 54 rings restored to source | `belowResolutionFactor` and the fallbacks below. A restored ring is the source ring, which the chords of the other rings were tested against. |
+
+The test itself differs from the paper as follows.
+
+| Aspect | Paper | This package |
+|---|---|---|
+| Side of a point | Parity of ray crossings with the sub-polyline and its chord | Winding number; any nonzero value is a conflict, and so is a point on the chord or on the sub-polyline. Every chord the paper's test rejects is rejected. |
+| Reference points | Point features and vertices of other lines inside the convex hull of the sub-polyline | Source vertices of all rings inside the bounding box of the stretch and within epsilon of the chord |
+| Lines simplified | One polyline among its neighbours | Every ring, each tested against the source vertices of the others |
+| Order of work | Douglas-Peucker first, then refinement of the edges in conflict | The test is part of the stopping condition. The recursion tree is the same, because the next vertex is always the furthest one. |
+| Data structures | Dynamic convex hull (Hershberger and Snoeyink 1992); parities updated per inserted vertex | Vertex grid in latitude rows; the inside test is computed again for every chord within epsilon |
+| Ties | Excluded by assumption | When every vertex of a rejected stretch is on the chord, the stretch is split at its middle vertex. |
+| Guarantee | A topologically correct result from a correct input | Relative to the source: no crossing is added, and every face keeps the number of polygons covering it. |
+
+`reducetzpb` takes 16.1 s on TBB 2026f with the test and the snapping changes,
+13.9 s before them (Apple M3 Max, one run each).
+
+The argument for the guarantee is in the header comment of `consistent.go`.
+It does not cover the step after simplification, the rounding of coordinates
+to the 1e-5 grid of the `.tzb`. [`checkcoverage`](#checking-the-result) runs
+on the built files for that reason.
 
 Segments shorter than `minSimplifyPoints = 4` are passed through unchanged,
 and so are segments below the resolution epsilon targets: a bounding box at
@@ -238,6 +282,12 @@ at `epsilon = 0.001`, one run per release:
 | 2026d | 550 | 56 | 0 | 0 |
 | 2026c | 547 | 54 | 0 | 0 |
 | 2026b | 555 | 54 | 0 | 0 |
+
+## References
+
+- Alan Saalfeld (1999). Topologically Consistent Line Simplification with the
+  Douglas-Peucker Algorithm. *Cartography and Geographic Information Science*
+  26(1), 7–18. <https://doi.org/10.1559/152304099782424901>
 
 ## Known limitations
 

@@ -10,7 +10,11 @@ import (
 	"github.com/ringsaturn/tzf/v2/internal/robust"
 )
 
-// Topologically consistent Douglas-Peucker, after Saalfeld (1999).
+// Topologically consistent Douglas-Peucker, after
+//
+//	Alan Saalfeld (1999). Topologically Consistent Line Simplification with
+//	the Douglas-Peucker Algorithm. Cartography and Geographic Information
+//	Science 26(1), 7-18. https://doi.org/10.1559/152304099782424901
 //
 // Plain Douglas-Peucker processes one path at a time: it replaces a stretch
 // of the path by the chord between its ends when every vertex in between is
@@ -46,6 +50,11 @@ import (
 // test rejects 550 chords, and the output has no crossing edges and no
 // uncovered region. Plain Douglas-Peucker on the same prepared source
 // leaves 129 crossing edge pairs and 17 uncovered regions (36,076 m²).
+//
+// The paper assumes input that has been topologically edited. The timezone
+// polygons come with no such guarantee, and the test here differs from the
+// paper's in several places; README.md of this package lists them under
+// "Differences from Saalfeld (1999)".
 
 // vertexGridRow is the height in degrees of one row of the vertex grid. A
 // chord's bounding box is a few epsilons tall, so a query touches few rows.
