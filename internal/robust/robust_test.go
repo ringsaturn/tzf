@@ -44,6 +44,34 @@ func TestOrientIsExact(t *testing.T) {
 	}
 }
 
+// A product of two differences can be too small or too large for float64.
+// A product that underflows to zero must not be read as "on the line".
+func TestOrientOutsideTheFloatRange(t *testing.T) {
+	const tiny = 5e-324
+	for _, tc := range []struct {
+		name    string
+		a, b, c [2]float64
+		want    int
+	}{
+		// The line falls from 3.5,0.5 to 4,0; the point is the smallest
+		// float64 above its end.
+		{"above the end of an edge", [2]float64{3.5, 0.5}, [2]float64{4, 0}, [2]float64{4, tiny}, 1},
+		{"below the end of an edge", [2]float64{3.5, 0.5}, [2]float64{4, 0}, [2]float64{4, -tiny}, -1},
+		{"both products underflow", [2]float64{0, 0}, [2]float64{1e-200, 2e-200}, [2]float64{2e-200, 5e-200}, 1},
+		{"both products underflow, on the line", [2]float64{0, 0}, [2]float64{1e-200, 1e-200}, [2]float64{3e-200, 3e-200}, 0},
+		{"both products overflow", [2]float64{0, 0}, [2]float64{1e200, 1e200}, [2]float64{2e200, 3e200}, 1},
+		{"both products overflow, on the line", [2]float64{0, 0}, [2]float64{1e200, 1e200}, [2]float64{3e200, 3e200}, 0},
+		{"a zero factor", [2]float64{0, 0}, [2]float64{1e-200, 0}, [2]float64{5e-201, 0}, 0},
+	} {
+		if got := Orient(tc.a, tc.b, tc.c); got != tc.want {
+			t.Errorf("%s: Orient(%v, %v, %v) = %d, want %d", tc.name, tc.a, tc.b, tc.c, got, tc.want)
+		}
+		if got := Orient(tc.b, tc.a, tc.c); got != -tc.want {
+			t.Errorf("%s, a and b swapped: %d, want %d", tc.name, got, -tc.want)
+		}
+	}
+}
+
 func TestOnSegment(t *testing.T) {
 	a, b := [2]float64{0.1, 0.1}, [2]float64{0.7, 0.7}
 	if !OnSegment(a, b, [2]float64{0.3, 0.3}) || !OnSegment(a, b, a) || !OnSegment(a, b, b) {
