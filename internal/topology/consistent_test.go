@@ -225,9 +225,10 @@ func TestDo_RingDoesNotCrossItself(t *testing.T) {
 }
 
 // Two rings that meet in one point without sharing an edge: Wedge's tip is
-// a vertex of Block's wavy east side. Nothing marks that vertex as a
-// junction, and it is within epsilon of the chord along the side. Dropping
-// it would leave the tip off Block's border.
+// a vertex of Block's wavy east side, within epsilon of the chord along the
+// side. Dropping it would leave the tip off Block's border. No edge is
+// shared there and only two rings meet, but edges lead from the vertex to
+// four others, which makes it a node.
 func TestDo_TouchingVerticesStay(t *testing.T) {
 	const epsilon = 0.005
 	input := &pb.Timezones{Version: "t", Timezones: []*pb.Timezone{
@@ -242,8 +243,10 @@ func TestDo_TouchingVerticesStay(t *testing.T) {
 	if err := Validate(out); err != nil {
 		t.Fatalf("Validate returned error: %v", err)
 	}
-	if stats.TouchVertices != 2 {
-		t.Fatalf("TouchVertices = %d, want the point of contact fixed in both rings", stats.TouchVertices)
+	// The point of contact in both rings, and nothing left for
+	// pinTouchingVertices.
+	if stats.FixedVertices != 2 || stats.TouchVertices != 0 {
+		t.Fatalf("FixedVertices = %d, TouchVertices = %d, want the point of contact fixed as a node in both rings", stats.FixedVertices, stats.TouchVertices)
 	}
 	block := ringByName(out, "Block")
 	if !ringHasVertex(block, 1.001, 0.5) {
@@ -253,4 +256,28 @@ func TestDo_TouchingVerticesStay(t *testing.T) {
 		t.Fatalf("Block's side was not simplified around the contact: %s", formatRing(block))
 	}
 	requireSameFaces(t, input, out)
+}
+
+// A ring that runs out along a slit and back along the same edges. The
+// slit's edges are used twice by one ring and are not shared; the vertex in
+// the middle of the slit is no node, and the ring passes through it twice.
+func TestPinTouchingVertices_RingAlongItsOwnEdge(t *testing.T) {
+	input := &pb.Timezones{Version: "t", Timezones: []*pb.Timezone{
+		{Name: "Slit", Polygons: []*pb.Polygon{{Points: lineToRing([][2]float32{
+			{0, 0}, {2, 0}, {2, 1}, {1, 1}, {1, 0.6}, {1, 0.3}, {1, 0.6}, {1, 1}, {0, 1},
+		})}}},
+	}}
+	rings := markRings(t, input)
+	ring := rings[ringRef{TimezoneIdx: 0, PolygonIdx: 0, HoleIdx: -1}]
+	before := len(ring.Fixed)
+	pinned := pinTouchingVertices(rings, newVertexGrid(rings))
+	if pinned != 2 || len(ring.Fixed) != before+2 {
+		t.Fatalf("pinned = %d, fixed %d before and %d after, want both passes through the middle of the slit fixed", pinned, before, len(ring.Fixed))
+	}
+	for idx, point := range openRingView(ring.Points) {
+		_, fixed := ring.Fixed[idx]
+		if middle := point.Lng == 1 && point.Lat == 0.6; middle && !fixed {
+			t.Fatalf("vertex %d in the middle of the slit is not fixed", idx)
+		}
+	}
 }

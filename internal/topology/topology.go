@@ -4,6 +4,7 @@ package topology
 
 import (
 	"cmp"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -70,9 +71,17 @@ type edgeUse struct {
 	Reversed bool
 }
 
+// edgeMeta describes one edge of a ring. Shared is set when other rings use
+// the same edge, in either direction; Group then names the rings that do,
+// this one included. Edges used by the same rings have the same Group.
 type edgeMeta struct {
-	Shared      bool
-	PartnerRing ringRef
+	Shared bool
+	Group  *ringGroup
+}
+
+// ringGroup is the set of rings that use an edge, in ringRef order.
+type ringGroup struct {
+	Rings []ringRef
 }
 
 type pointKey struct {
@@ -112,8 +121,9 @@ type Stats struct {
 	SnappedRings            int
 	SnappedInsertedVertices int
 	FixedVertices           int
-	// TouchVertices counts the vertices fixed because another ring vertex
-	// has the same coordinates without sharing an edge there.
+	// TouchVertices counts the vertices fixed by pinTouchingVertices: those
+	// that are no node and still share their coordinates with a ring vertex
+	// outside their shared chain.
 	TouchVertices int
 	// ChordsRejected counts the chords within epsilon that Douglas-Peucker
 	// had to split because they would have passed over another vertex.
@@ -227,13 +237,13 @@ func simplifyTimezones(input *pb.Timezones, epsilon float64, consistent bool) (*
 
 	output := prepareBaseline(input, &stats)
 	baseline := normalizeTimezones(output)
-	rings, edgeIndex, vertexIndex := collectRings(output)
+	rings, edgeIndex := collectRings(output)
 	stats.InputRings = len(rings)
 	for _, ring := range rings {
 		stats.InputPoints += ring.OriginalLen
 	}
 	markSharedEdges(rings, edgeIndex)
-	markFixedVertices(rings, vertexIndex, &stats)
+	markFixedVertices(rings, vertexDegrees(edgeIndex), &stats)
 	var vertices *vertexGrid
 	if consistent {
 		vertices = newVertexGrid(rings)
@@ -372,7 +382,11 @@ func pinSourceSegments(ring *ringData, sharedCache map[sharedSegmentKey][]*pb.Po
 		if !ok {
 			return segment
 		}
-		partners[edges[0].PartnerRing] = struct{}{}
+		if group := edges[0].Group; group != nil {
+			for _, partner := range group.Rings {
+				partners[partner] = struct{}{}
+			}
+		}
 		if reversed {
 			sharedCache[key] = reverseOpenPath(segment)
 		} else {
@@ -754,20 +768,19 @@ func normalizeLng(v float32) float32 {
 
 func collectRings(
 	input *pb.Timezones,
-) (map[ringRef]*ringData, map[edgeKey][]edgeUse, map[pointKey]map[ringRef]struct{}) {
+) (map[ringRef]*ringData, map[edgeKey][]edgeUse) {
 	rings := make(map[ringRef]*ringData)
 	edgeIndex := make(map[edgeKey][]edgeUse)
-	vertexIndex := make(map[pointKey]map[ringRef]struct{})
 
 	for timezoneIdx, timezone := range input.Timezones {
 		for polygonIdx, polygon := range timezone.Polygons {
-			addRing(rings, edgeIndex, vertexIndex, ringRef{
+			addRing(rings, edgeIndex, ringRef{
 				TimezoneIdx: timezoneIdx,
 				PolygonIdx:  polygonIdx,
 				HoleIdx:     -1,
 			}, polygon.Points)
 			for holeIdx, hole := range polygon.Holes {
-				addRing(rings, edgeIndex, vertexIndex, ringRef{
+				addRing(rings, edgeIndex, ringRef{
 					TimezoneIdx: timezoneIdx,
 					PolygonIdx:  polygonIdx,
 					HoleIdx:     holeIdx,
@@ -776,13 +789,12 @@ func collectRings(
 		}
 	}
 
-	return rings, edgeIndex, vertexIndex
+	return rings, edgeIndex
 }
 
 func addRing(
 	rings map[ringRef]*ringData,
 	edgeIndex map[edgeKey][]edgeUse,
-	vertexIndex map[pointKey]map[ringRef]struct{},
 	ref ringRef,
 	points []*pb.Point,
 ) {
@@ -799,12 +811,6 @@ func addRing(
 		Fixed:       make(map[int]struct{}),
 	}
 	for idx, point := range unique {
-		key := newPointKey(point)
-		if vertexIndex[key] == nil {
-			vertexIndex[key] = make(map[ringRef]struct{})
-		}
-		vertexIndex[key][ref] = struct{}{}
-
 		next := unique[(idx+1)%len(unique)]
 		from := newPointKey(point)
 		to := newPointKey(next)
@@ -819,45 +825,89 @@ func addRing(
 	}
 }
 
+// markSharedEdges marks every edge that two or more rings use. Two rings
+// along a border use its edges in opposite directions. Where polygons
+// overlap on purpose, a border has more users: the border of Xinjiang with
+// Kazakhstan is an edge of Asia/Urumqi, of Asia/Shanghai, which contains
+// Asia/Urumqi, and of Asia/Almaty. All of them have to receive the same
+// simplified chain, so the direction of a use does not matter here.
+//
+// An edge one ring uses twice is left unshared.
 func markSharedEdges(rings map[ringRef]*ringData, edgeIndex map[edgeKey][]edgeUse) {
+	groups := make(map[string]*ringGroup)
+	var members []ringRef
+	var key []byte
 	for _, uses := range edgeIndex {
-		if len(uses) != 2 {
+		if len(uses) < 2 {
 			continue
 		}
-		if uses[0].Ring == uses[1].Ring {
+		members = members[:0]
+		for _, use := range uses {
+			members = append(members, use.Ring)
+		}
+		slices.SortFunc(members, compareRingRef)
+		if len(slices.Compact(members)) != len(uses) {
 			continue
 		}
-		if uses[0].From == uses[1].From && uses[0].To == uses[1].To {
-			continue
+		key = key[:0]
+		for _, ref := range members {
+			key = binary.AppendVarint(key, int64(ref.TimezoneIdx))
+			key = binary.AppendVarint(key, int64(ref.PolygonIdx))
+			key = binary.AppendVarint(key, int64(ref.HoleIdx))
 		}
-		rings[uses[0].Ring].Edges[uses[0].EdgeIdx] = edgeMeta{
-			Shared:      true,
-			PartnerRing: uses[1].Ring,
+		group := groups[string(key)]
+		if group == nil {
+			group = &ringGroup{Rings: slices.Clone(members)}
+			groups[string(key)] = group
 		}
-		rings[uses[1].Ring].Edges[uses[1].EdgeIdx] = edgeMeta{
-			Shared:      true,
-			PartnerRing: uses[0].Ring,
+		for _, use := range uses {
+			rings[use.Ring].Edges[use.EdgeIdx] = edgeMeta{Shared: true, Group: group}
 		}
 	}
 }
 
+// vertexDegrees returns, for every vertex, the number of distinct vertices
+// that an edge of any ring connects it to.
+func vertexDegrees(edgeIndex map[edgeKey][]edgeUse) map[pointKey]uint8 {
+	degrees := make(map[pointKey]uint8, len(edgeIndex))
+	count := func(key pointKey) {
+		if degrees[key] < math.MaxUint8 {
+			degrees[key]++
+		}
+	}
+	for edge := range edgeIndex {
+		if edge.A == edge.B {
+			continue
+		}
+		count(edge.A)
+		count(edge.B)
+	}
+	return degrees
+}
+
 // markFixedVertices marks ring vertices that must not be moved during
-// Douglas-Peucker simplification. A vertex is fixed when it is a true
-// multi-way topological node (3+ distinct rings meeting at a point), when it
-// is a transition between a shared and a non-shared edge, or when the two
-// adjacent shared edges belong to different partners.
+// Douglas-Peucker simplification. A vertex is fixed when it is a node of
+// the map (edges lead from it to three or more other vertices), when it is a
+// transition between a shared and a non-shared edge, or when its two edges
+// are shared with different rings.
 //
-// Pinning the shared↔non-shared transitions (and partner changes) is what
+// The number of rings at a vertex does not make it a node. Three or more
+// rings can pass through a vertex along the same two edges; they form one
+// group, share the chain, and the vertex stays free. TBB 2026f has 183,570
+// such vertices, most of them on the border of Xinjiang, which Asia/Urumqi,
+// Asia/Shanghai and the neighbouring zone all follow.
+//
+// Pinning the shared↔non-shared transitions (and group changes) is what
 // guarantees that every decomposed segment is either entirely local or
-// entirely shared with a single partner. A segment mixing shared and local
+// entirely shared by one group of rings. A segment mixing shared and local
 // edges cannot be keyed in the shared-segment cache (see
 // sharedSegmentCacheKey), so the two sides of a border would be simplified
 // independently and drift apart, opening coverage gaps / overlaps. The cost
 // is one pinned vertex per shared-chain end, which is exactly the vertex the
 // border needs to stay closed.
-func markFixedVertices(rings map[ringRef]*ringData, vertexIndex map[pointKey]map[ringRef]struct{}, stats *Stats) {
+func markFixedVertices(rings map[ringRef]*ringData, degrees map[pointKey]uint8, stats *Stats) {
 	for ref, ring := range rings {
-		markFixedVerticesInRing(ring, vertexIndex)
+		markFixedVerticesInRing(ring, degrees)
 		if stats != nil {
 			stats.FixedVertices += len(ring.Fixed)
 		}
@@ -869,14 +919,14 @@ func markFixedVertices(rings map[ringRef]*ringData, vertexIndex map[pointKey]map
 // boundaries for the shared-edge deduplication pass. It shares its predicate
 // with markFixedVertices so the simplification and deduplication passes cut
 // every ring at exactly the same vertices.
-func markFixedVerticesForDedup(rings map[ringRef]*ringData, vertexIndex map[pointKey]map[ringRef]struct{}) {
+func markFixedVerticesForDedup(rings map[ringRef]*ringData, degrees map[pointKey]uint8) {
 	for ref, ring := range rings {
-		markFixedVerticesInRing(ring, vertexIndex)
+		markFixedVerticesInRing(ring, degrees)
 		rings[ref] = ring
 	}
 }
 
-func markFixedVerticesInRing(ring *ringData, vertexIndex map[pointKey]map[ringRef]struct{}) {
+func markFixedVerticesInRing(ring *ringData, degrees map[pointKey]uint8) {
 	unique := ringUniquePoints(ring.Points)
 	if len(unique) == 0 {
 		return
@@ -890,13 +940,13 @@ func markFixedVerticesInRing(ring *ringData, vertexIndex map[pointKey]map[ringRe
 			ring.Fixed[idx] = struct{}{}
 			continue
 		}
-		// Both adjacent edges are shared but with different partners.
-		if prev.Shared && next.Shared && prev.PartnerRing != next.PartnerRing {
+		// Both adjacent edges are shared but with different rings.
+		if prev.Shared && next.Shared && prev.Group != next.Group {
 			ring.Fixed[idx] = struct{}{}
 			continue
 		}
-		// Three or more rings meet at this vertex.
-		if len(vertexIndex[newPointKey(unique[idx])]) > 2 {
+		// Edges lead from this vertex to three or more others.
+		if degrees[newPointKey(unique[idx])] > 2 {
 			ring.Fixed[idx] = struct{}{}
 		}
 	}
@@ -953,9 +1003,9 @@ func isEntirelyShared(edges []edgeMeta) bool {
 	if !edges[0].Shared {
 		return false
 	}
-	partner := edges[0].PartnerRing
+	group := edges[0].Group
 	for _, e := range edges[1:] {
-		if !e.Shared || e.PartnerRing != partner {
+		if !e.Shared || e.Group != group {
 			return false
 		}
 	}
@@ -1143,9 +1193,9 @@ func sharedSegmentCacheKey(
 	if len(segment) < 2 || len(segmentEdges) == 0 {
 		return sharedSegmentKey{}, false, false
 	}
-	partner := segmentEdges[0].PartnerRing
+	group := segmentEdges[0].Group
 	for _, edge := range segmentEdges {
-		if !edge.Shared || edge.PartnerRing != partner {
+		if !edge.Shared || edge.Group != group {
 			return sharedSegmentKey{}, false, false
 		}
 	}

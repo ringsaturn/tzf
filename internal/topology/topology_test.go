@@ -193,9 +193,13 @@ func TestSharedSegmentCacheKey_MatchesReverseDirection(t *testing.T) {
 	segment := lineToRing([][2]float32{
 		{1, 0}, {1, 0.5}, {1, 1},
 	})
+	group := &ringGroup{Rings: []ringRef{
+		{TimezoneIdx: 0, PolygonIdx: 0, HoleIdx: -1},
+		{TimezoneIdx: 1, PolygonIdx: 0, HoleIdx: -1},
+	}}
 	edges := []edgeMeta{
-		{Shared: true, PartnerRing: ringRef{TimezoneIdx: 1, PolygonIdx: 0, HoleIdx: -1}},
-		{Shared: true, PartnerRing: ringRef{TimezoneIdx: 1, PolygonIdx: 0, HoleIdx: -1}},
+		{Shared: true, Group: group},
+		{Shared: true, Group: group},
 	}
 
 	keyA, reversedA, okA := sharedSegmentCacheKey(segment, edges)

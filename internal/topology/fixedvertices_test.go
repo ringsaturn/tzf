@@ -12,9 +12,9 @@ import (
 func markRings(t *testing.T, input *pb.Timezones) map[ringRef]*ringData {
 	t.Helper()
 	output := prepareBaseline(input, nil)
-	rings, edgeIndex, vertexIndex := collectRings(output)
+	rings, edgeIndex := collectRings(output)
 	markSharedEdges(rings, edgeIndex)
-	markFixedVertices(rings, vertexIndex, nil)
+	markFixedVertices(rings, vertexDegrees(edgeIndex), nil)
 	return rings
 }
 
@@ -134,14 +134,14 @@ func TestMarkFixedVertices_SegmentsAreHomogeneous(t *testing.T) {
 						continue
 					}
 					segments++
-					partner := edgeSegment[0].PartnerRing
+					group := edgeSegment[0].Group
 					shared := edgeSegment[0].Shared
 					for _, e := range edgeSegment[1:] {
 						if e.Shared != shared {
 							t.Fatalf("%+v: segment mixes shared and local edges", ref)
 						}
-						if shared && e.PartnerRing != partner {
-							t.Fatalf("%+v: segment mixes partners %+v and %+v", ref, partner, e.PartnerRing)
+						if shared && e.Group != group {
+							t.Fatalf("%+v: segment mixes groups %+v and %+v", ref, group, e.Group)
 						}
 					}
 				}

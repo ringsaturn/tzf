@@ -94,7 +94,7 @@ func TestPrepareBaseline_SnapsTJunctionWithinFloat32Spacing(t *testing.T) {
 	if !ringHasVertex(out.Timezones[0].Polygons[0].Points, next, 11) {
 		t.Fatalf("Land did not receive the junction vertex one float32 step off its edge at %v", lng)
 	}
-	rings, edgeIndex, _ := collectRings(out)
+	rings, edgeIndex := collectRings(out)
 	markSharedEdges(rings, edgeIndex)
 	for ref, ring := range rings {
 		if out.Timezones[ref.TimezoneIdx].Name != "Land" {
@@ -146,7 +146,7 @@ func TestPrepareBaseline_NearDuplicateVerticesStayShared(t *testing.T) {
 	}}
 
 	out := PrepareBaseline(input)
-	rings, edgeIndex, _ := collectRings(out)
+	rings, edgeIndex := collectRings(out)
 	markSharedEdges(rings, edgeIndex)
 	for ref, ring := range rings {
 		name := out.Timezones[ref.TimezoneIdx].Name
@@ -361,5 +361,86 @@ func assertWestEastCoverage(t *testing.T, input, out *pb.Timezones, latFrom, lat
 	}
 	if overlap == 0 || overlap == samples {
 		t.Fatalf("test input: %d of %d samples in the overlap, want some on both sides of East's border", overlap, samples)
+	}
+}
+
+// A border that three rings follow: Inner lies inside Outer and both reach
+// to the border with Neighbour between 0.2 and 0.8 of latitude, the way
+// Asia/Urumqi lies inside Asia/Shanghai along the border with Kazakhstan.
+// The vertices of that stretch are no nodes: every ring passes through them
+// along the same two edges.
+func borderOfThreeRings() *pb.Timezones {
+	return &pb.Timezones{Version: "t", Timezones: []*pb.Timezone{
+		{Name: "Neighbour", Polygons: []*pb.Polygon{{Points: lineToRing([][2]float32{
+			{-1, 0}, {0, 0}, {0.0005, 0.1}, {0.001, 0.2}, {0.0015, 0.35}, {0.001, 0.5},
+			{0.0015, 0.65}, {0.001, 0.8}, {0.0005, 0.9}, {0, 1}, {-1, 1},
+		})}}},
+		{Name: "Outer", Polygons: []*pb.Polygon{{Points: lineToRing([][2]float32{
+			{0, 0}, {2, 0}, {2, 1}, {0, 1}, {0.0005, 0.9}, {0.001, 0.8}, {0.0015, 0.65},
+			{0.001, 0.5}, {0.0015, 0.35}, {0.001, 0.2}, {0.0005, 0.1},
+		})}}},
+		{Name: "Inner", Polygons: []*pb.Polygon{{Points: lineToRing([][2]float32{
+			{0.001, 0.8}, {0.0015, 0.65}, {0.001, 0.5}, {0.0015, 0.35}, {0.001, 0.2},
+			{1, 0.2}, {1, 0.8},
+		})}}},
+	}}
+}
+
+func TestDo_BorderOfThreeRingsIsSimplifiedOnce(t *testing.T) {
+	input := borderOfThreeRings()
+	out, stats := DoWithStats(input, 0.005)
+	if err := ValidateWithOptions(out, ReductionValidateOptions()); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+	for _, name := range []string{"Neighbour", "Outer", "Inner"} {
+		ring := ringByName(out, name)
+		if !ringHasVertex(ring, 0.001, 0.2) || !ringHasVertex(ring, 0.001, 0.8) {
+			t.Fatalf("%s lost a node of the border: %s", name, formatRing(ring))
+		}
+		for _, lat := range []float32{0.35, 0.5, 0.65} {
+			if ringHasVertex(ring, 0.0015, lat) || ringHasVertex(ring, 0.001, lat) {
+				t.Fatalf("%s kept the vertex at latitude %v of a border within epsilon of its chord: %s", name, lat, formatRing(ring))
+			}
+		}
+	}
+	// The nodes at 0.2 and 0.8 in three rings each, and the two ends of the
+	// border in two.
+	if stats.FixedVertices != 10 {
+		t.Fatalf("FixedVertices = %d, want 10", stats.FixedVertices)
+	}
+	requireSameFaces(t, input, out)
+}
+
+func TestBuildTopoTimezones_BorderOfThreeRingsStoredOnce(t *testing.T) {
+	input := borderOfThreeRings()
+	topo := BuildTopoTimezones(input)
+	references := make(map[int32]int)
+	for _, tz := range topo.Timezones {
+		for _, polygon := range tz.Polygons {
+			for _, segment := range polygon.Exterior {
+				switch content := segment.Content.(type) {
+				case *pb.RingSegment_EdgeForward:
+					references[content.EdgeForward]++
+				case *pb.RingSegment_EdgeReversed:
+					references[content.EdgeReversed]++
+				}
+			}
+		}
+	}
+	var three []*pb.SharedEdge
+	for id, n := range references {
+		if n == 3 {
+			three = append(three, topo.SharedEdges[id])
+		}
+	}
+	if len(three) != 1 || len(three[0].Points) != 5 {
+		t.Fatalf("references per shared edge = %v, want one edge of five points used by three rings", references)
+	}
+	decoded := DecodeTopoTimezones(topo)
+	for i, tz := range PrepareBaseline(input).Timezones {
+		want, got := toCoords(tz.Polygons[0].Points), toCoords(decoded.Timezones[i].Polygons[0].Points)
+		if len(want) != len(got) {
+			t.Fatalf("%s: %d points decoded, want %d", tz.Name, len(got), len(want))
+		}
 	}
 }

@@ -29,9 +29,9 @@ func BuildTopoTimezones(input *pb.Timezones) *pb.TopoTimezones {
 	snapVertices(normalized, nil)
 
 	// Build topology structures: shared edge detection and fixed-vertex marking.
-	rings, edgeIndex, vertexIndex := collectRings(normalized)
+	rings, edgeIndex := collectRings(normalized)
 	markSharedEdges(rings, edgeIndex)
-	markFixedVerticesForDedup(rings, vertexIndex)
+	markFixedVerticesForDedup(rings, vertexDegrees(edgeIndex))
 
 	// Decompose every ring into segments, building the shared edge library.
 	sharedEdges := make([]*pb.SharedEdge, 0)
