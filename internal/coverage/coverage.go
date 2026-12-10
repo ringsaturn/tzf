@@ -1,14 +1,21 @@
 // Package coverage measures how a set of polygons covers the plane. The
 // timezone polygons are meant to tile the world: every point belongs to one
 // polygon, apart from the areas upstream lists as intentional overlaps. This
-// package finds the places where that does not hold: the regions no polygon
-// covers (gaps) and the regions more than one polygon covers (overlaps),
-// each with its area, its position and the polygons found there.
+// package finds the places where that does not hold, each as a polygon with
+// its area:
 //
-// The result is computed from the polygon edges and is exact up to float64
-// rounding of the reported areas; it does not sample. A gap of any size is
-// found, including the slivers of a few square metres that a border leaves
-// when its two sides do not use the same vertices.
+//   - gaps, the regions no polygon covers: the connected pieces of the
+//     domain minus the union of the polygons;
+//   - overlaps, the regions several polygons cover: the connected pieces of
+//     the intersection of the polygons each one names.
+//
+// The result is computed from the polygon edges; it does not sample, and it
+// has no tolerance. A gap of any size is found, including the slivers of a
+// few square metres that a border leaves when its two sides do not use the
+// same vertices. Every decision is made on the exact coordinates. float64
+// rounding enters in two places, both after the decisions: the reported
+// areas, and the vertices of a region that are points where two input edges
+// cross.
 //
 // # Method
 //
@@ -23,16 +30,29 @@
 // 1.3% of the 8.3 million edges of the full TBB 2026f data, 6% of the 1.1
 // million edges of the simplified data.
 //
-// The remaining edges are cut into vertical slabs at every endpoint and
-// every crossing. Inside a slab the edges do not meet, so they have one
-// order from bottom to top, and adding up their contributions in that order
-// gives the count between each pair of neighbours. Neighbouring pieces with
-// the same count are joined into regions across slab boundaries.
+// The remaining edges are cut where they cross and where an end of one lies
+// inside another, so that the pieces meet only at their ends (subdivide).
+// The point where two edges cross has rational coordinates, and it keeps
+// them: rounding it would move it off both edges, and a piece that ends at a
+// moved point can cross edges the original did not. Pieces that coincide
+// cancel in the same way as whole edges. The pieces form a planar graph
+// whose faces each have one cover count, and tracing the boundaries of the
+// faces in the graph gives the rings of every region (newGraph, graph.ring).
 //
-// The order inside a slab is decided at the slab's middle with exact
-// rational arithmetic whenever float64 cannot tell two edges apart, so edges
-// that lie on one line are recognised as such and a gap is not reported as
-// an overlap or the reverse.
+// The counts come from a sweep over the vertical slabs between the
+// longitudes of the vertices (graph.sweep). Inside a slab the pieces do not
+// meet, so they have one order from bottom to top, and adding up their
+// weights in that order gives the count between each pair of neighbours.
+// The same pass sums the areas and joins the outer boundary of a face with
+// the boundaries of the islands in it. float64 orders two pieces when they
+// are further apart than its error; rational arithmetic orders the rest.
+//
+// A face has one cover count, but not always one set of polygons: where A
+// lies over the border between B and C, both sides are covered twice, and
+// the border cancelled. For the faces several polygons cover, the borders
+// inside are put back and the face is divided along them
+// (graph.splitOverlaps), so that every overlap is the intersection of the
+// polygons it names.
 //
 // # Counting and ray casting
 //
@@ -48,17 +68,15 @@
 package coverage
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
 	"strings"
 
 	"github.com/ringsaturn/tzf/v2/internal/embedbin"
 	"github.com/ringsaturn/tzf/v2/internal/geom"
 	pb "github.com/ringsaturn/tzf/v2/internal/model"
-	"github.com/ringsaturn/tzf/v2/internal/robust"
-	"github.com/tidwall/rtree"
 )
 
 // Outside is the name reported for the area beyond the domain, which counts
@@ -68,9 +86,13 @@ const Outside = "(outside)"
 // earthRadius is the mean radius used to convert areas to square metres.
 const earthRadius = 6371008.8
 
-// orderFilter is the difference in latitude above which float64 is trusted
-// to order two edges at a given longitude. Evaluating an edge at a longitude
-// is off by less than 2e-13 degrees for coordinates within ±360.
+// orderFilter is the difference in latitude, in degrees, above which
+// float64 is trusted to order two edges at a given longitude. Evaluating an
+// edge at a float64 longitude is off by less than 2e-13 degrees for
+// coordinates within ±360. Scaled coordinates scale the error and the filter
+// with them. Where the longitude or an end of the edge is a rounded
+// crossing, the sweep adds the error that brings, which grows with the
+// slope of the edge (sweepEdge.slack).
 const orderFilter = 1e-11
 
 // atLng and atLat place a region's reported point inside one of its parts,
@@ -117,6 +139,16 @@ type Region struct {
 	Area float64
 	// SquareDegrees is the region's area in the lng/lat plane.
 	SquareDegrees float64
+	// Exterior is the region's outer boundary, counter-clockwise and closed:
+	// its first point is repeated at the end. Its vertices are the corners
+	// of the region. A corner is a vertex of an input ring, or the point
+	// where two input edges cross, rounded to float64. A region thinner than
+	// float64 resolves is still reported, with its area, and its rounded
+	// ring can then enclose nothing.
+	Exterior [][2]float64
+	// Holes are the boundaries of the areas inside Exterior that are not
+	// part of the region, clockwise and closed.
+	Holes [][][2]float64
 	// Min and Max bound the region.
 	Min, Max [2]float64
 	// At is a point inside the region.
@@ -244,369 +276,116 @@ func Analyze(polygons []Polygon, domain Rect) *Report {
 func AnalyzeScaled(polygons []Polygon, domain Rect, scale float64) *Report {
 	report := &Report{}
 
-	net := make(map[edge]int32)
-	for _, polygon := range polygons {
-		report.Edges += addRing(net, polygon.Exterior, false)
-		for _, hole := range polygon.Holes {
-			report.Edges += addRing(net, hole, true)
-		}
-	}
+	net := make(map[edge]load)
+	report.Edges = polygonEdges(polygons, func(a, b point) {
+		addEdge(net, a, b, 1)
+	})
 	report.Unpaired = len(net)
 
-	// The outside is a polygon with the domain as its hole. Only the hole's
-	// bottom and top matter: vertical edges have no width for the sweep.
-	addEdge(net, [2]float64{domain.Max[0], domain.Min[1]}, [2]float64{domain.Min[0], domain.Min[1]}, 1)
-	addEdge(net, [2]float64{domain.Min[0], domain.Max[1]}, [2]float64{domain.Max[0], domain.Max[1]}, 1)
-
-	segments := make([]segment, 0, len(net))
-	for e, w := range net {
-		if e.ax == e.bx {
-			continue
-		}
-		// edge runs left to right; a positive net weight has the polygon on
-		// its left, which is above.
-		segments = append(segments, segment{lx: e.ax, ly: e.ay, rx: e.bx, ry: e.by, up: w})
+	// The outside is a polygon with the domain as its hole, which runs
+	// clockwise: along the bottom to the left, up, along the top, down.
+	corners := [4]point{
+		{domain.Max[0], domain.Min[1]},
+		{domain.Min[0], domain.Min[1]},
+		{domain.Min[0], domain.Max[1]},
+		{domain.Max[0], domain.Max[1]},
 	}
-	slices.SortFunc(segments, func(a, b segment) int {
-		for _, d := range [...]float64{a.lx - b.lx, a.ly - b.ly, a.rx - b.rx, a.ry - b.ry} {
-			switch {
-			case d < 0:
-				return -1
-			case d > 0:
-				return 1
-			}
+	for i, corner := range corners {
+		if next := corners[(i+1)%len(corners)]; next != corner {
+			addEdge(net, corner, next, 1)
 		}
-		return 0
-	})
-
-	parts := sweep(segments, eventLongitudes(segments), scale)
-	report.Regions = regions(parts, polygons, domain, scale)
-	return report
-}
-
-// edge is an undirected ring edge, stored from its smaller endpoint (by
-// longitude, then latitude) to its larger one.
-type edge struct {
-	ax, ay, bx, by float64
-}
-
-// addRing adds the edges of one ring to net, each with the weight +1 in the
-// direction that has the polygon on its left, and returns the number added.
-func addRing(net map[edge]int32, ring [][2]float64, hole bool) int {
-	if n := len(ring); n > 1 && ring[0] == ring[n-1] {
-		ring = ring[:n-1]
 	}
-	if len(ring) < 3 {
-		return 0
-	}
-	area := 0.0
-	for i, p := range ring {
-		q := ring[(i+1)%len(ring)]
-		area += float64(p[0]*q[1]) - float64(q[0]*p[1])
-	}
-	// The polygon is on the left of a counter-clockwise exterior and of a
-	// clockwise hole.
-	forward := (area >= 0) != hole
-	added := 0
-	for i, p := range ring {
-		q := ring[(i+1)%len(ring)]
-		if p == q {
-			continue
-		}
-		if forward {
-			addEdge(net, p, q, 1)
-		} else {
-			addEdge(net, q, p, 1)
-		}
-		added++
-	}
-	return added
-}
-
-// addEdge adds weight to the directed edge a→b. Opposite directions cancel
-// and an edge whose weight returns to zero leaves the map.
-func addEdge(net map[edge]int32, a, b [2]float64, weight int32) {
-	key := edge{ax: a[0], ay: a[1], bx: b[0], by: b[1]}
-	if a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]) {
-		key = edge{ax: b[0], ay: b[1], bx: a[0], by: a[1]}
-		weight = -weight
-	}
-	if w := net[key] + weight; w == 0 {
-		delete(net, key)
-	} else {
-		net[key] = w
-	}
-}
-
-// segment is a non-vertical unpaired edge from its left end to its right
-// end. up is the change in the number of covering polygons when the segment
-// is crossed upwards.
-type segment struct {
-	lx, ly, rx, ry float64
-	up             int32
-	// y is the latitude at the middle of the current slab.
-	y float64
-}
-
-// at returns the segment's latitude at longitude x within its range.
-func (s *segment) at(x float64) float64 {
-	switch {
-	case x <= s.lx:
-		return s.ly
-	case x >= s.rx:
-		return s.ry
-	}
-	return s.ly + (s.ry-s.ly)*((x-s.lx)/(s.rx-s.lx))
-}
-
-// eventLongitudes returns, in increasing order, every longitude at which the
-// bottom-to-top order of the segments can change: their endpoints and the
-// points where two of them cross.
-func eventLongitudes(segments []segment) []float64 {
-	xs := make([]float64, 0, 2*len(segments))
-	var tree rtree.RTreeG[int]
-	for i := range segments {
-		s := &segments[i]
-		xs = append(xs, s.lx, s.rx)
-		tree.Insert([2]float64{s.lx, min(s.ly, s.ry)}, [2]float64{s.rx, max(s.ly, s.ry)}, i)
-	}
-	for i := range segments {
-		s := &segments[i]
-		a1, a2 := [2]float64{s.lx, s.ly}, [2]float64{s.rx, s.ry}
-		tree.Search([2]float64{s.lx, min(s.ly, s.ry)}, [2]float64{s.rx, max(s.ly, s.ry)}, func(_, _ [2]float64, j int) bool {
-			if j <= i {
-				return true
-			}
-			t := &segments[j]
-			b1, b2 := [2]float64{t.lx, t.ly}, [2]float64{t.rx, t.ry}
-			// Segments that touch, share an end or lie on one line do not
-			// change order anywhere but at an endpoint.
-			if robust.Orient(a1, a2, b1)*robust.Orient(a1, a2, b2) >= 0 || robust.Orient(b1, b2, a1)*robust.Orient(b1, b2, a2) >= 0 {
-				return true
-			}
-			x := crossingLongitude(a1, a2, b1, b2)
-			xs = append(xs, min(max(x, s.lx, t.lx), s.rx, t.rx))
-			return true
-		})
-	}
-	slices.Sort(xs)
-	return slices.Compact(xs)
-}
-
-// part is the piece of a region inside one slab: the area between two
-// segments that are neighbours there. Areas are in square metres and square
-// degrees, positions in the coordinates of the input.
-type part struct {
-	layers        int32
-	area, degrees float64
-	min, max      [2]float64
-	at            [2]float64
-	height        float64
-}
-
-// span is the latitude range a part occupies on one side of its slab.
-type span struct {
-	lo, hi float64
-	id     int32
-	layers int32
-}
-
-// sweep walks the slabs between consecutive event longitudes and returns the
-// parts whose cover count is not one, merged into regions: parts[i].layers
-// is zero for every part that was merged into another.
-func sweep(segments []segment, xs []float64, scale float64) []part {
-	var (
-		parts  []part
-		parent []int32
-		active []*segment
-		// left and right hold the spans of the current slab on its two
-		// sides, previous the right side of the slab before it.
-		left, right, previous []span
-		next                  int
-	)
-	find := func(i int32) int32 {
-		for parent[i] != i {
-			parent[i] = parent[parent[i]]
-			i = parent[i]
-		}
-		return i
-	}
-
-	for i := 0; i+1 < len(xs); i++ {
-		xl, xr := xs[i], xs[i+1]
-		kept := active[:0]
-		for _, s := range active {
-			if s.rx > xl {
-				kept = append(kept, s)
-			}
-		}
-		active = kept
-		for next < len(segments) && segments[next].lx <= xl {
-			active = append(active, &segments[next])
-			next++
-		}
-		xm := xl + (xr-xl)/2
-		if xm <= xl || xm >= xr {
-			// The slab is narrower than float64 can split.
-			continue
-		}
-		for _, s := range active {
-			s.y = s.at(xm)
-		}
-		// The order of the previous slab is nearly the order of this one,
-		// which is the case insertion sort is linear for.
-		for a := 1; a < len(active); a++ {
-			s := active[a]
-			b := a
-			for b > 0 && compareAt(active[b-1], s, xm) > 0 {
-				active[b] = active[b-1]
-				b--
-			}
-			active[b] = s
-		}
-
-		left, right = left[:0], right[:0]
-		layers := int32(1)
-		for a := 0; a < len(active); {
-			// Segments on one line are crossed together.
-			lower := active[a]
-			layers += lower.up
-			for a++; a < len(active) && compareAt(lower, active[a], xm) == 0; a++ {
-				layers += active[a].up
-			}
-			if a == len(active) || layers == 1 {
-				continue
-			}
-			upper := active[a]
-			lo := [3]float64{lower.at(xl), lower.y, lower.at(xr)}
-			hi := [3]float64{upper.at(xl), upper.y, upper.at(xr)}
-			heights := [3]float64{max(hi[0]-lo[0], 0), max(hi[1]-lo[1], 0), max(hi[2]-lo[2], 0)}
-			if heights[0] == 0 && heights[1] == 0 && heights[2] == 0 {
-				continue
-			}
-			at := [2]float64{xm, lo[1] + heights[1]/2}
-			if x := xl + atLng*(xr-xl); x > xl && x < xr {
-				if bottom, top := lower.at(x), upper.at(x); top > bottom {
-					if y := bottom + atLat*(top-bottom); y > bottom && y < top {
-						at = [2]float64{x, y}
-					}
-				}
-			}
-			id := int32(len(parts))
-			parts = append(parts, part{
-				layers:  layers,
-				area:    sphereArea(xl/scale, xr/scale, lo, hi, scale),
-				degrees: (heights[0] + heights[2]) / 2 * (xr - xl) / (scale * scale),
-				min:     [2]float64{xl, min(lo[0], lo[2])},
-				max:     [2]float64{xr, max(hi[0], hi[2])},
-				at:      at,
-				height:  heights[1],
-			})
-			parent = append(parent, id)
-			left = append(left, span{lo: lo[0], hi: hi[0], id: id, layers: layers})
-			right = append(right, span{lo: lo[2], hi: hi[2], id: id, layers: layers})
-		}
-
-		// Parts of neighbouring slabs belong to one region when they have
-		// the same count and share a stretch of the boundary between them.
-		// A vertical edge cannot separate them there: it would make the
-		// counts differ.
-		for a, b := 0, 0; a < len(previous) && b < len(left); {
-			p, c := previous[a], left[b]
-			if p.layers == c.layers && min(p.hi, c.hi) > max(p.lo, c.lo) {
-				if rp, rc := find(p.id), find(c.id); rp != rc {
-					parent[rc] = rp
-				}
-			}
-			if p.hi < c.hi {
-				a++
-			} else {
-				b++
-			}
-		}
-		previous = append(previous[:0], right...)
-	}
-
-	for i := range parts {
-		root := find(int32(i))
-		if root == int32(i) {
-			continue
-		}
-		into, from := &parts[root], &parts[i]
-		into.area += from.area
-		into.degrees += from.degrees
-		into.min = [2]float64{min(into.min[0], from.min[0]), min(into.min[1], from.min[1])}
-		into.max = [2]float64{max(into.max[0], from.max[0]), max(into.max[1], from.max[1])}
-		// The reported point is taken from the tallest part.
-		if from.height > into.height {
-			into.at, into.height = from.at, from.height
-		}
-		from.layers = 1
-	}
-	return parts
-}
-
-// sphereArea returns the area in square metres between two segments over the
-// slab from longitude xl to xr in degrees, given their latitudes, in degrees
-// times scale, at the slab's left side, middle and right side. Longitude and
-// latitude are taken as plane coordinates for the shape and the sphere for
-// the measure, integrated with Simpson's rule.
-func sphereArea(xl, xr float64, lo, hi [3]float64, scale float64) float64 {
-	const rad = math.Pi / 180
-	strip := func(i int) float64 {
-		if hi[i] <= lo[i] {
-			return 0
-		}
-		// sin(hi) - sin(lo), written so that thin strips keep their digits.
-		return 2 * math.Cos((hi[i]+lo[i])/2/scale*rad) * math.Sin((hi[i]-lo[i])/2/scale*rad)
-	}
-	return earthRadius * earthRadius * (xr - xl) * rad * (strip(0) + 4*strip(1) + strip(2)) / 6
-}
-
-// regions turns the merged parts into the report's regions and names the
-// polygons found at each.
-func regions(parts []part, polygons []Polygon, domain Rect, scale float64) []Region {
-	var out []Region
-	for _, p := range parts {
-		if p.layers == 1 || p.area <= 0 {
-			continue
-		}
-		out = append(out, Region{
-			Layers:        int(p.layers),
-			Area:          p.area,
-			SquareDegrees: p.degrees,
-			Min:           p.min,
-			Max:           p.max,
-			At:            p.at,
-		})
-	}
-	slices.SortFunc(out, func(a, b Region) int {
-		for _, d := range [...]float64{b.Area - a.Area, a.At[0] - b.At[0], a.At[1] - b.At[1]} {
-			switch {
-			case d < 0:
-				return -1
-			case d > 0:
-				return 1
-			}
-		}
-		return a.Layers - b.Layers
-	})
-	if len(out) == 0 {
-		return nil
+	source := make(map[edge]load, len(net))
+	for e, l := range net {
+		source[e] = l
 	}
 
 	locate := newLocator(polygons)
-	for i := range out {
-		region := &out[i]
-		at := region.At
-		region.Zones = locate.zones(at)
-		if at[0] < domain.Min[0] || at[0] > domain.Max[0] || at[1] < domain.Min[1] || at[1] > domain.Max[1] {
+	g, parts := arrange(net, scale)
+	if split := g.splitOverlaps(parts, source, polygons, locate, scale); split != nil {
+		g = newGraph(split)
+		parts = g.sweep(1, scale)
+	}
+	report.Regions = g.regions(parts, locate, domain, scale)
+	return report
+}
+
+// regions turns the faces whose cover count is not one into the report's
+// regions and names the polygons found at each.
+func (g *graph) regions(parts []part, locate *locator, domain Rect, scale float64) []Region {
+	type shape struct {
+		exterior [][2]float64
+		holes    [][][2]float64
+		min, max point
+	}
+	shapes := make(map[int32]*shape)
+	closed := func(ring []point) [][2]float64 {
+		out := make([][2]float64, 0, len(ring)+1)
+		for _, p := range ring {
+			out = append(out, [2]float64{p[0] / scale, p[1] / scale})
+		}
+		return append(out, out[0])
+	}
+	for c := range g.first {
+		if g.count[c] == 1 {
+			continue
+		}
+		root := g.find(int32(c))
+		s := shapes[root]
+		if s == nil {
+			s = &shape{}
+			shapes[root] = s
+		}
+		ring, sign := g.ring(int32(c))
+		if sign <= 0 {
+			// An island thinner than float64 resolves leaves no hole.
+			if len(ring) >= 3 {
+				s.holes = append(s.holes, closed(ring))
+			}
+			continue
+		}
+		if s.exterior != nil {
+			panic("coverage: a face has two outer boundaries")
+		}
+		s.exterior = closed(ring)
+		s.min, s.max = ring[0], ring[0]
+		for _, p := range ring {
+			s.min = point{min(s.min[0], p[0]), min(s.min[1], p[1])}
+			s.max = point{max(s.max[0], p[0]), max(s.max[1], p[1])}
+		}
+	}
+
+	var out []Region
+	for root, f := range g.faces(parts) {
+		s := shapes[root]
+		if s == nil || s.exterior == nil {
+			panic("coverage: a face has no outer boundary")
+		}
+		if f.area <= 0 {
+			continue
+		}
+		slices.SortFunc(s.holes, func(a, b [][2]float64) int {
+			return cmp.Or(cmp.Compare(a[0][0], b[0][0]), cmp.Compare(a[0][1], b[0][1]))
+		})
+		region := Region{
+			Layers:        int(g.count[root]),
+			Area:          f.area,
+			SquareDegrees: f.degrees,
+			Exterior:      s.exterior,
+			Holes:         s.holes,
+			Min:           [2]float64{s.min[0] / scale, s.min[1] / scale},
+			Max:           [2]float64{s.max[0] / scale, s.max[1] / scale},
+			At:            [2]float64{f.at[0] / scale, f.at[1] / scale},
+			Zones:         locate.zones(f.at),
+		}
+		if f.at[0] < domain.Min[0] || f.at[0] > domain.Max[0] || f.at[1] < domain.Min[1] || f.at[1] > domain.Max[1] {
 			region.Zones = append(region.Zones, Outside)
 		}
-		region.At = [2]float64{at[0] / scale, at[1] / scale}
-		region.Min = [2]float64{region.Min[0] / scale, region.Min[1] / scale}
-		region.Max = [2]float64{region.Max[0] / scale, region.Max[1] / scale}
+		out = append(out, region)
 	}
+	slices.SortFunc(out, func(a, b Region) int {
+		return cmp.Or(cmp.Compare(b.Area, a.Area), cmp.Compare(a.At[0], b.At[0]), cmp.Compare(a.At[1], b.At[1]), cmp.Compare(a.Layers, b.Layers))
+	})
 	return out
 }
 
@@ -663,56 +442,4 @@ func (l *locator) zones(at [2]float64) []string {
 		}
 	}
 	return names
-}
-
-// compareAt orders two segments by latitude at longitude x, which both span.
-// Their y fields hold the float64 latitudes at x.
-func compareAt(s, t *segment, x float64) int {
-	switch d := s.y - t.y; {
-	case d > orderFilter:
-		return 1
-	case d < -orderFilter:
-		return -1
-	}
-	if s.ly == s.ry && t.ly == t.ry {
-		switch {
-		case s.ly < t.ly:
-			return -1
-		case s.ly > t.ly:
-			return 1
-		}
-		return 0
-	}
-	// The latitude of a segment at x is n/d with
-	//   n = ly*(rx-x) + ry*(x-lx)   and   d = rx-lx > 0,
-	// so the order is the sign of n_s*d_t - n_t*d_s.
-	height := func(g *segment) (n, d *big.Rat) {
-		a := new(big.Rat).Mul(rat(g.ly), new(big.Rat).Sub(rat(g.rx), rat(x)))
-		b := new(big.Rat).Mul(rat(g.ry), new(big.Rat).Sub(rat(x), rat(g.lx)))
-		return a.Add(a, b), new(big.Rat).Sub(rat(g.rx), rat(g.lx))
-	}
-	ns, ds := height(s)
-	nt, dt := height(t)
-	return ns.Mul(ns, dt).Cmp(nt.Mul(nt, ds))
-}
-
-// crossingLongitude returns the longitude at which the lines through a1→a2
-// and b1→b2 cross, rounded to float64 from the exact value. The lines must
-// not be parallel.
-func crossingLongitude(a1, a2, b1, b2 [2]float64) float64 {
-	sub := func(p, q float64) *big.Rat { return new(big.Rat).Sub(rat(p), rat(q)) }
-	cross := func(ux, uy, vx, vy *big.Rat) *big.Rat {
-		l := new(big.Rat).Mul(ux, vy)
-		return l.Sub(l, new(big.Rat).Mul(uy, vx))
-	}
-	ax, ay := sub(a2[0], a1[0]), sub(a2[1], a1[1])
-	bx, by := sub(b2[0], b1[0]), sub(b2[1], b1[1])
-	t := cross(sub(b1[0], a1[0]), sub(b1[1], a1[1]), bx, by)
-	t.Quo(t, cross(ax, ay, bx, by))
-	x, _ := t.Mul(t, ax).Add(t, rat(a1[0])).Float64()
-	return x
-}
-
-func rat(v float64) *big.Rat {
-	return new(big.Rat).SetFloat64(v)
 }
