@@ -248,3 +248,53 @@ func TestDecodeTopoTimezones_ThreeAdjacentZones(t *testing.T) {
 
 	t.Logf("shared edges: %d (two borders expected)", len(topo.SharedEdges))
 }
+
+// An enclave: Inner's ring is the hole of Outer, and the source starts the
+// two rings at different vertices. The chain is one shared edge that both
+// rings reference.
+func TestBuildTopoTimezones_EnclaveStoredOnce(t *testing.T) {
+	input := &pb.Timezones{Version: "test", Timezones: []*pb.Timezone{
+		{Name: "Outer", Polygons: []*pb.Polygon{{
+			Points: lineToRing([][2]float32{{0, 0}, {4, 0}, {4, 4}, {0, 4}}),
+			Holes: []*pb.Polygon{{Points: lineToRing([][2]float32{
+				{3, 3}, {3, 1}, {1, 1}, {1, 3},
+			})}},
+		}}},
+		{Name: "Inner", Polygons: []*pb.Polygon{{Points: lineToRing([][2]float32{
+			{3, 1}, {3, 3}, {1, 3}, {1, 1},
+		})}}},
+	}}
+	topo := BuildTopoTimezones(input)
+	if len(topo.SharedEdges) != 1 {
+		t.Fatalf("%d shared edges, want the enclave's ring stored once", len(topo.SharedEdges))
+	}
+	hole := topo.Timezones[0].Polygons[0].Holes[0].Exterior
+	inner := topo.Timezones[1].Polygons[0].Exterior
+	if len(hole) != 1 || len(inner) != 1 {
+		t.Fatalf("hole has %d segments and Inner %d, want one each", len(hole), len(inner))
+	}
+	_, holeReversed := hole[0].Content.(*pb.RingSegment_EdgeReversed)
+	_, innerReversed := inner[0].Content.(*pb.RingSegment_EdgeReversed)
+	_, holeInline := hole[0].Content.(*pb.RingSegment_Inline)
+	_, innerInline := inner[0].Content.(*pb.RingSegment_Inline)
+	if holeInline || innerInline || holeReversed == innerReversed {
+		t.Fatalf("hole %T and Inner %T, want one reference forward and one reversed", hole[0].Content, inner[0].Content)
+	}
+
+	decoded := DecodeTopoTimezones(topo)
+	if err := Validate(decoded); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+	want := map[[2]float32]bool{{1, 1}: true, {3, 1}: true, {3, 3}: true, {1, 3}: true}
+	for _, ring := range [][]*pb.Point{decoded.Timezones[0].Polygons[0].Holes[0].Points, decoded.Timezones[1].Polygons[0].Points} {
+		unique := toCoords(ringUniquePoints(ring))
+		if len(unique) != len(want) {
+			t.Fatalf("decoded ring has %d vertices, want %d: %s", len(unique), len(want), formatRing(ring))
+		}
+		for _, p := range unique {
+			if !want[p] {
+				t.Fatalf("decoded ring has a vertex the source lacks: %s", formatRing(ring))
+			}
+		}
+	}
+}
