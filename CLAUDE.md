@@ -20,11 +20,13 @@ both the runtime and the pipeline:
   `convert.Do` are now `internal/{reduce,preindex,convert}`; external users
   drive the pipeline through the CLIs): `internal/model` (native mirrors of
   the retired tzf.v1 schema + gob codec), `internal/{topology,gridindex,
-  polyline,polyf,preindexexclude,borderchange,maps}`, `internal/embedenc`
+  polyline,polyf,preindexexclude,borderchange,maps}`, `internal/coverage`
+  (exact gap/overlap analysis of a polygon set) and `internal/robust`
+  (exact orientation predicate), `internal/embedenc`
   (embedbin encoder + `Verify`/`VerifyM`), `internal/pbref` (reference
   finders for parity), `internal/parity` (source-parity tests, env-gated).
 - CLIs: `cmd/` (user-facing `tzf`, `full-demo`, `debug` and the pipeline
-  stages `geojson2tzpb` … `topo2embed`, `tzb2tzm`), harnesses under
+  stages `geojson2tzpb` … `topo2embed`, `tzb2tzm`, `checkcoverage`), harnesses under
   `internal/cmd/` (`embedcompare`, `bench-memory`, …).
 
 There is **no protobuf and no pb parser anywhere**; pipeline intermediates
@@ -56,7 +58,17 @@ make test         # golangci-lint + go test -race (parity env wired to tmp/tzf-d
 make bench        # query benchmarks over the embedded artifacts
 make bench-memory # retained-heap per finder
 make parity       # full embedcompare gate (deep E+M verify + dense + boundary)
+make backtest     # pipeline + coverage gate + parity on the 5 most recent upstream releases
 ```
+
+`make backtest` (`scripts/backtest.sh`, `VERSIONS="2026f 2026d"` names the
+releases) builds each release in `tmp/backtest/<version>` through
+`build-tzf-dist-dev.sh` with `WORK_DIR`/`DIST_DIR` overridden, so it touches
+neither `tmp/tzf-dist-dev` nor `../tzf-dist`. The `backtest` workflow runs
+the same script as one job per release on pull requests and pushes that
+change `cmd/`, `internal/` or the two scripts. Run it after any change to
+`internal/topology`, `internal/reduce` or another pipeline stage: the
+default build covers one release only.
 
 Run a single test:
 ```bash
@@ -201,7 +213,8 @@ byte-identical; lite differs only via preindex regeneration).
 Pipeline packages: `internal/convert` (GeoJSON↔model), `internal/reduce`,
 `internal/preindex`, `internal/topology`, `internal/gridindex`,
 `internal/polyline`, `internal/polyf`, `internal/preindexexclude`,
-`internal/borderchange`, `internal/embedenc` (the embedbin encoder +
+`internal/borderchange`, `internal/coverage`, `internal/robust`,
+`internal/embedenc` (the embedbin encoder +
 `Verify`/`VerifyM`), `internal/pbref` (reference finders reproducing the
 deleted v1 query semantics for parity), `internal/parity` (source-parity
 tests, gated on `TZF_PARITY_TOPO` / `TZF_PARITY_PREINDEX` pointing at
@@ -241,7 +254,8 @@ the pb artifacts and the v1 data line is frozen (decision 2026-08-28).
 
 The topology-aware simplification engine. Key files:
 
-- **`topology.go`** — `DoWithStats(input, epsilon)` is the main entry point. Pipeline: normalize coordinates → fix winding order → remove zero-length edges → snap T-junction vertices → collect rings + edge/vertex indices → mark shared edges → mark fixed vertices → simplify each ring using Douglas-Peucker with a shared-segment cache → validate fallbacks.
+- **`topology.go`** — `DoWithStats(input, epsilon)` is the main entry point. Pipeline: normalize coordinates → fix winding order → remove zero-length edges → snap T-junction vertices → collect rings + edge/vertex indices → mark shared edges → mark fixed vertices → pin touching vertices → simplify each ring using topologically consistent Douglas-Peucker with a shared-segment cache → validate fallbacks. `simplifyTimezones(input, epsilon, consistent)` is the implementation; `consistent=false` is plain Douglas-Peucker and exists for tests.
+- **`consistent.go`** — the Saalfeld-style consistency test: `simplifyOpenPath` (Douglas-Peucker, same arithmetic and tie-breaking as the orb library's), `vertexGrid` (all source vertices in latitude rows), `chordBlocked` / `enclosed` (exact predicates from `internal/robust`), `pinTouchingVertices`. Reference: Alan Saalfeld (1999), "Topologically Consistent Line Simplification with the Douglas-Peucker Algorithm", Cartography and Geographic Information Science 26(1), 7–18, https://doi.org/10.1559/152304099782424901. The differences from the paper are documented in one place, `internal/topology/README.md` ("Differences from Saalfeld (1999)"); other documents link to it.
 - **`dedup.go`** — `BuildTopoTimezones` / `DecodeTopoTimezones`: converts flat `Timezones` into the `TopoTimezones` shared-edge format. Uses `markFixedVerticesForDedup` (stricter than the simplification variant) to split rings at shared/non-shared boundaries.
 - **`validate.go`** — `Validate` / `MustValidateForReduction`: geometry checks (winding, closure, self-intersection, zero-length edges). `ReductionValidateOptions` disables same-direction shared edge checks for disputed-territory data.
 
@@ -251,6 +265,11 @@ The topology-aware simplification engine. Key files:
 - `markFixedVertices` (simplification) only fixes 3+-ring junction vertices. `markFixedVerticesForDedup` also fixes shared↔non-shared transitions.
 - Enclave rings (hole whose shape = another timezone's exterior) are detected by `isEntirelyShared`; both partner rings rotate to the lexicographically smallest vertex (`findCanonicalStart`) before entering the shared-segment cache, ensuring identical simplification results.
 - Simplified rings failing `hasSelfIntersection` (≤100 pts, O(n²)) or `ringHasZeroLengthEdge` fall back to the original unmodified input ring via `getOriginalRing`.
+- `snapVertices` judges "vertex on a neighbour's edge" at the precision the coordinates are stored at (`snapToleranceFor`: 1e-6 plus 1.5 float32 spacings, 2.4e-5° beyond 128°). The model stores float32, which moves a junction vertex off the edge by more than the fixed 1e-6 at high longitudes; an unsnapped junction leaves a sliver that is uncovered or covered twice.
+- `removeZeroLengthEdges` merges near-duplicate vertices (adjacent, under 1e-6° apart) through one global map (`nearDuplicateVertices`), so every ring keeps the same survivor. Dropping by ring order made the two rings along a border keep different vertices and unshared the border.
+- A chord within epsilon is accepted only when the closed region between the source stretch and the chord contains no source vertex other than the stretch's own (`chordBlocked`); a rejected chord is split at its furthest vertex. The test runs against source vertices, never against simplified neighbours, so the result is independent of ring order and both rings of a shared chain still get one cached result. Simplified borders therefore cross only where source borders cross, and simplification cannot turn a covered area into an uncovered one (TBB 2026f, epsilon 0.001: 550 chords rejected, 0 crossing edge pairs, 0 gaps; plain Douglas-Peucker leaves 129 pairs and 17 gaps). Regression tests: `coverage_test.go`, `consistent_test.go`, `TestDo_ExteriorKeepsBumpAroundHole`; each fails with `consistent=false`.
+- `pinTouchingVertices` runs after `markFixedVertices`, simplification path only. It fixes vertices whose coordinates another ring vertex has without being its shared-chain partner (two rings meeting in a point with no shared edge; 8 on 2026f). `chordBlocked` treats a stretch's own coordinates as part of the path, which is only correct when no other ring passes through them.
+- `escapedHoleRings` and the self-intersection fallback remain as checks on the result. With the consistency test an exterior cannot pass over its holes' vertices, so the hole-escape tests run `simplifyTimezones(..., false)` to reach that code.
 
 ### `internal/reduce` Package
 
@@ -298,6 +317,32 @@ Google Maps Encoded Polyline codec, replacing `github.com/twpayne/go-polyline`.
 
 Used by `reduce/compress.go` and `reduce/compress_topo.go`.
 
+### `internal/coverage` and `internal/robust` Packages
+
+`coverage.Analyze(polygons, domain)` returns every region of the domain that
+no polygon covers (`Report.Gaps()`) and every region several cover
+(`Report.Overlaps()`), each with area (m² on the sphere and square degrees),
+bounding box, a point inside and the zones found at that point. The result
+is exact for the coordinates given: no sampling, no tolerance.
+
+- Method: each ring edge is read with its polygon on the left; an edge two
+  rings traverse in opposite directions cancels. The remaining edges (1.3%
+  of full 2026f, 6% of lite) bound exactly the regions whose cover count is
+  not 1. They are cut into vertical slabs at every endpoint and crossing and
+  counted bottom-up per slab; comparisons use a float64 filter with a
+  `math/big.Rat` fallback, and `robust.Orient` is the exact orientation
+  predicate (Shewchuk error bound, `big.Rat` fallback).
+- The domain is handled as one more polygon ("outside") whose hole is the
+  domain, so an uncovered strip along the domain border is reported too.
+- The count is a winding sum. It equals what ray casting finds when rings
+  are simple and holes nested; a self-crossing ring can differ. `Zones`
+  comes from the finder's own `geom` point-in-polygon at `Region.At`, and
+  the tests require `Layers == len(Zones)` on random inputs.
+- `FromTimezones` takes model data; `FromExpanded` + `AnalyzeScaled` analyse
+  a `.tzb` on its integer 1e-5 grid, the coordinates queries run on.
+- Cost on 2026f (Apple M3 Max, one run each): full `.topo.gob` 2.1 s
+  / 670 MB peak RSS, `full.tzb` 1.5 s / 360 MB, `lite.tzb` 0.2 s / 105 MB.
+
 ### CLI Tools (`cmd/`)
 
 | Tool | Input | Output | Purpose |
@@ -310,6 +355,7 @@ Used by `reduce/compress.go` and `reduce/compress_topo.go`.
 | `preindextzpb` | `.topology.gob` | `.preindex.gob` | Tile pre-indexing |
 | `topo2embed` | `.compress.topo.gob` (+`-preindex .preindex.gob`) | `.tzb` / `.tzm` | Embedded binary encoder (`-profile e\|m`) |
 | `tzb2tzm` | `.tzb` | `.tzm` | pb-free transcode to the memory profile |
+| `checkcoverage` | any pipeline `.gob` or `.tzb` | report, exit status | Coverage gate: lists uncovered and multiply covered regions; exit 1 when uncovered area exceeds `-max-gap-area` (default 0) |
 | `tzf` | — | — | CLI lookup over `NewDefaultFinder` |
 
 The `*tzpb` command names are a v1-era holdover (there is no protobuf in the
@@ -322,3 +368,5 @@ tzf-dist's `build.yml` invoke them by name.
 - **Disputed territories:** Some timezone pairs share edges in the same direction (e.g. Israel/Palestine). `ReductionValidateOptions` disables `CheckSameDirectionSharedEdges` to allow this.
 - **Source data zero-length edges:** Certain rings (e.g. Macau border-crossing building outline) have duplicate adjacent vertices in the upstream data; these must be stripped before topology analysis.
 - **Fallback rings:** ~200 rings simplify to degenerate or self-intersecting shapes and revert to original geometry. They are mostly tiny island outlines and building-footprint enclaves.
+- **Intentional overlaps:** upstream lists 26 zone pairs in `expectedZoneOverlaps.json` whose polygons overlap on purpose. The Germany–Luxembourg border rivers are a condominium: each polygon extends to the far bank, so the two borders are separate lines a river width apart and only 133 of Luxembourg's 18,079 edges coincide with a Berlin edge. Such borders are single-use edges, simplified per ring. Plain Douglas-Peucker moved the two lines past each other where the strip is narrower than 2·epsilon and left areas no polygon covered (21,899 m² near 6.13°E 50.03°N on 2026f); the consistency test in `consistent.go` prevents that. `checkcoverage` reports these overlaps (47 regions in `lite.tzb`), it does not fail on them.
+- **Published data and the coverage gate:** `tzf-dist v0.0.2026-f` was built before the snapping and consistency fixes and fails `checkcoverage` (lite.tzb 63 gaps / 308,604 m², the largest 149,547 m² at 7.5°W 69.35°S; full.tzb 49 gaps / 276,281 m²). A rebuild with this tree gives 0 gaps for both; `scripts/build-tzf-dist-dev.sh` runs the gate after building, tzf-dist's own `build.yml` does not yet.

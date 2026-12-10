@@ -24,11 +24,24 @@ confuse area and winding calculations.
 ### 2. Vertex snapping
 
 `snapVertices` detects T-junctions: cases where a vertex of one ring lies
-exactly on an edge of another ring but is not yet a vertex there. It inserts
+on an edge of another ring but is not yet a vertex there. It inserts
 the missing vertex so that subsequent edge-hash matching can recognise the
 shared boundary. An R-Tree spatial index limits the search to nearby vertices.
 Only one snapping pass is performed; the source data is expected to be nearly
 aligned already.
+
+"On an edge" is judged at the precision the coordinates are stored at
+(`snapToleranceFor`): 1e-6°, the grid upstream rounds to, plus 1.5 times the
+float32 spacing at the coordinates involved. The spacing is 1.5e-5° beyond
+128° of longitude, so a fixed 1e-6° tolerance misses junction vertices there
+and leaves a sliver that is uncovered or covered twice (TBB 2026f: 97
+vertices inserted with the fixed tolerance, 221 with this one).
+
+Before snapping results are indexed, `removeZeroLengthEdges` drops edges
+between adjacent vertices that are the same point within 1e-6°. Which vertex
+of such a pair is kept is decided once for all rings
+(`nearDuplicateVertices`), so the two rings along a border keep the same
+one and the border stays shared.
 
 ### 3. Shared edge detection
 
@@ -57,6 +70,12 @@ with the same partner) are intentionally **not** fixed. Marking them would
 fragment the chain into many tiny segments and leave Douglas-Peucker with
 nothing to compress.
 
+The simplification path fixes one more kind of vertex
+(`pinTouchingVertices`): a vertex whose coordinates another ring vertex has
+as well, without the two being partners in a shared chain. Two rings meet in
+that point, or one ring meets itself, with no shared edge. TBB 2026f has 8
+such vertices.
+
 ### 5. Simplification
 
 `simplifyRing` splits each ring at its fixed vertices into segments and
@@ -75,6 +94,84 @@ segment stores the result; the partner ring retrieves it and reverses the
 point order if necessary. This guarantees both sides of a shared boundary use
 identical simplified coordinates.
 
+#### Topological consistency
+
+Douglas-Peucker accepts the chord between the two ends of a stretch of a
+path when every vertex in between is within epsilon of the chord. That test
+uses one path only. A chord can therefore end up beyond a neighbouring
+border or beyond another part of the same ring; the two lines then cross,
+and between the crossings an area that two polygons covered is covered by
+neither, or a ring intersects itself.
+
+`simplifyOpenPath` (`consistent.go`) adds a test to the stopping condition,
+after [Saalfeld (1999)](#references): a chord within epsilon is accepted only
+if the closed region between the stretch and the chord contains no vertex of
+the source data other than the vertices of the stretch itself
+(`chordBlocked`). A rejected chord is
+split at its furthest vertex, the same step Douglas-Peucker takes for a
+chord out of tolerance. The test runs against the source vertices, so the
+result does not depend on the order in which paths are simplified and both
+rings of a shared chain still get one cached result. Vertices are looked up
+in a grid of latitude rows (`vertexGrid`), and the inside test uses exact
+orientation predicates (`internal/robust`), because a vertex on a meridian
+border lies exactly on the chord of a path along that meridian.
+
+With this test the simplified borders cross only where the source borders
+cross, and every face of the source keeps its neighbours and the number of
+polygons covering it. Measured on TBB 2026f at `epsilon = 0.001`, both runs
+on the same prepared source:
+
+| | Plain Douglas-Peucker | With the consistency test |
+|---|---|---|
+| Output points | 1,128,036 | 1,128,625 |
+| Chords rejected | 0 | 550 |
+| Crossing edge pairs in the output | 129 | 0 |
+| Uncovered regions (`checkcoverage`) | 17, 36,076 m² in total | 0 |
+| Rings restored to source | 64 | 54 |
+
+#### Differences from Saalfeld (1999)
+
+The paper assumes input that has been topologically edited and is free of
+inconsistencies, so that the nearest external point is some distance δ > 0
+from every line, and it assumes no ties among the candidate vertices. The
+timezone polygons come with no such guarantee.
+[timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder)
+assembles them from OpenStreetMap boundaries, one closed ring per zone and
+hole, and the pipeline model stores them as float32. The table lists what
+the simplifier receives on TBB 2026f and how each case is handled.
+
+| Property of the data | TBB 2026f | Handling |
+|---|---|---|
+| Every border is stored in both neighbouring rings | 8,293,004 ring vertices at 4,138,840 distinct coordinates | Shared chains are found by edge hash and simplified once. The test excludes the vertices of a stretch by coordinate and uses source vertices only, so both rings get the same answer. |
+| A vertex lies on a neighbour's edge without being a vertex there | 221 vertices | Inserted before the analysis (`snapVertices`), with a tolerance that follows the float32 spacing. |
+| Adjacent vertices are the same point within 1e-6° | not counted | Merged with one choice for all rings (`nearDuplicateVertices`). |
+| Areas no polygon covers, in the float32 data before snapping | 90 regions, 533,895 m² in total | None remain after the two steps above. |
+| Rings meet in one point without sharing an edge | 8 ring vertices | Fixed before simplification (`pinTouchingVertices`). |
+| Polygons overlap on purpose | 49 regions; upstream lists 26 zone pairs in `expectedZoneOverlaps.json` | The two borders are separate lines, in places a few metres apart, which is closer than epsilon. Each is tested against the source vertices of the other. |
+| Edges cross | 2 pairs | Left as they are. Simplification adds no crossing. |
+| A vertex lies exactly on a neighbour's straight border (the meridians that bound the ocean zones) | not counted | A vertex on the chord counts as a conflict, and the predicates are exact. |
+| Features are smaller than epsilon (building outlines used as enclaves) | 126 segments left unsimplified, 54 rings restored to source | `belowResolutionFactor` and the fallbacks below. A restored ring is the source ring, which the chords of the other rings were tested against. |
+
+The test itself differs from the paper as follows.
+
+| Aspect | Paper | This package |
+|---|---|---|
+| Side of a point | Parity of ray crossings with the sub-polyline and its chord | Winding number; any nonzero value is a conflict, and so is a point on the chord or on the sub-polyline. Every chord the paper's test rejects is rejected. |
+| Reference points | Point features and vertices of other lines inside the convex hull of the sub-polyline | Source vertices of all rings inside the bounding box of the stretch and within epsilon of the chord |
+| Lines simplified | One polyline among its neighbours | Every ring, each tested against the source vertices of the others |
+| Order of work | Douglas-Peucker first, then refinement of the edges in conflict | The test is part of the stopping condition. The recursion tree is the same, because the next vertex is always the furthest one. |
+| Data structures | Dynamic convex hull (Hershberger and Snoeyink 1992); parities updated per inserted vertex | Vertex grid in latitude rows; the inside test is computed again for every chord within epsilon |
+| Ties | Excluded by assumption | When every vertex of a rejected stretch is on the chord, the stretch is split at its middle vertex. |
+| Guarantee | A topologically correct result from a correct input | Relative to the source: no crossing is added, and every face keeps the number of polygons covering it. |
+
+`reducetzpb` takes 16.1 s on TBB 2026f with the test and the snapping changes,
+13.9 s before them (Apple M3 Max, one run each).
+
+The argument for the guarantee is in the header comment of `consistent.go`.
+It does not cover the step after simplification, the rounding of coordinates
+to the 1e-5 grid of the `.tzb`. [`checkcoverage`](#checking-the-result) runs
+on the built files for that reason.
+
 Segments shorter than `minSimplifyPoints = 4` are passed through unchanged,
 and so are segments below the resolution epsilon targets: a bounding box at
 most `belowResolutionFactor = 4` epsilons wide and tall. Douglas-Peucker
@@ -92,6 +189,13 @@ Rings are simplified independently, so a polygon-level check
 contains all of its holes — the case of a tiny exterior collapsing around
 building-sized holes that themselves fell back — and any hole still outside
 the restored exterior. The `.tzb` encoder rejects such polygons.
+
+With the consistency test an exterior cannot pass over the vertices of its
+holes, and `escapedHoleRings` found nothing on TBB 2026f. It remains as a
+check on the result; its tests run plain Douglas-Peucker
+(`simplifyTimezones` with `consistent` false) to reach it. The
+self-intersection check compares with a tolerance of 1e-6 and still restores
+rings whose short edges come within that tolerance of each other.
 
 Restoring one ring alone would break the shared borders the cache keeps
 identical, so a restored ring pins its shared chains in `sharedCache` to
@@ -138,12 +242,52 @@ if err := topology.Validate(output); err != nil { ... }
 `Stats.String()` returns a multi-line summary suitable for logging:
 
 ```
-topology_rings: total=2078 no_fixed=1476 one_fixed=16 multi_fixed=581 fallback=168 hole_escape=0 resimplified=0
-topology_points: input=8022588 snapped_inserted=100 fallback_points=5463 fixed_vertices=173757
-topology_segments: total=175226 shared=2300(1.31%) skipped_short=170247(97.16%) skipped_small=0(0.00%) ...
-topology_segment_points: input=8197799 output=1258366 reduction=84.65%
-topology_segment_length_buckets: le10=170732 le25=409 le50=424 le100=561 gt100=3100
+topology_rings: total=2148 no_fixed=1527 one_fixed=4 multi_fixed=613 fallback=54 hole_escape=0 resimplified=37
+topology_points: input=8293004 snapped_inserted=221 fallback_points=8736 fixed_vertices=187218 touch_vertices=8 chords_rejected=550
+topology_segments: total=188749 shared=4906(2.60%) skipped_short=184045(97.51%) skipped_small=126(0.07%) ...
+topology_segment_points: input=8481741 output=1304992 reduction=84.61%
+topology_segment_length_buckets: le10=184595 le25=380 le50=375 le100=491 gt100=2908
 ```
+
+The sample is TBB 2026f at `epsilon = 0.001`.
+
+## Checking the result
+
+`internal/coverage` computes, from the polygon edges, every region that no
+polygon covers and every region that several cover, with area, position and
+the zones found there. `cmd/checkcoverage` runs it on any pipeline file
+(`Timezones`, `TopoTimezones`, `CompressedTopoTimezones` gob, or a `.tzb` on
+its integer grid) and exits with status 1 when the uncovered area exceeds
+`-max-gap-area` (default 0). `scripts/build-tzf-dist-dev.sh` runs it on the
+built `lite.tzb` and `full.tzb`.
+
+```
+$ go run ./cmd/checkcoverage lite.tzb
+coverage: edges=1126384 unpaired=67130 gaps=0 (0 m²) overlaps=47 (1.67623e+12 m²)
+```
+
+The overlaps are the areas upstream assigns to two zones on purpose
+(`expectedZoneOverlaps.json`), such as Asia/Shanghai and Asia/Urumqi.
+
+`scripts/backtest.sh` (`make backtest`) builds the most recent upstream
+releases, each in its own directory, and applies the coverage gate and the
+`embedcompare` parity harness to each. The `backtest` workflow runs it as one
+job per release on pull requests and pushes that change the pipeline. Results
+at `epsilon = 0.001`, one run per release:
+
+| TBB | Chords rejected | Rings restored to source | Uncovered regions in `lite.tzb` | Uncovered regions in `full.tzb` |
+|---|---|---|---|---|
+| 2026f | 550 | 54 | 0 | 0 |
+| 2026e | 552 | 56 | 0 | 0 |
+| 2026d | 550 | 56 | 0 | 0 |
+| 2026c | 547 | 54 | 0 | 0 |
+| 2026b | 555 | 54 | 0 | 0 |
+
+## References
+
+- Alan Saalfeld (1999). Topologically Consistent Line Simplification with the
+  Douglas-Peucker Algorithm. *Cartography and Geographic Information Science*
+  26(1), 7–18. <https://doi.org/10.1559/152304099782424901>
 
 ## Known limitations
 
@@ -152,8 +296,9 @@ topology_segment_length_buckets: le10=170732 le25=409 le50=424 le100=561 gt100=3
   coastline edges and small island boundaries that cannot be reduced further at
   `epsilon = 0.001` without losing geographic fidelity.
 - **Fallback rings** — rings that collapse to fewer than 3 unique points after
-  simplification fall back to their original geometry (~168 rings in the global
-  dataset). These are typically very small island polygons.
+  simplification fall back to their original geometry (54 rings on TBB 2026f,
+  including those restored by the other checks). These are typically very
+  small island polygons.
 - **Antimeridian shared-chain cache misses** — edges crossing the antimeridian
   have coordinates at −180° on one side and +180° on the other, so they
   generate different segment signatures and skip the shared cache. Both sides

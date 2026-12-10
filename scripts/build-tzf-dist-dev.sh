@@ -21,9 +21,13 @@ if [ "${1:-}" = "--shim-only" ]; then
   SHIM_ONLY=true
 fi
 
+# WORK_DIR and DIST_DIR can be overridden to build another boundary release
+# next to the default one (scripts/backtest.sh does). The GeoJSON download is
+# skipped when WORK_DIR already holds one, so a WORK_DIR belongs to one
+# TBB_VERSION.
 TBB_VERSION="${TBB_VERSION:-2026f}"
-WORK_DIR=tmp/tzf-dist-dev
-DIST_DIR=../tzf-dist
+WORK_DIR="${WORK_DIR:-tmp/tzf-dist-dev}"
+DIST_DIR="${DIST_DIR:-../tzf-dist}"
 
 if [ ! -d "$DIST_DIR" ]; then
   echo "error: $DIST_DIR not found — clone https://github.com/ringsaturn/tzf-dist next to this repo" >&2
@@ -105,6 +109,12 @@ go run ./cmd/topo2embed -profile e -preindex "$D".topology.preindex.gob \
 go run ./cmd/topo2embed -profile e -preindex "$D".topology.preindex.gob \
   -o "$DIST_DIR"/full.tzb "$D".compress.topo.gob
 go run ./cmd/tzb2tzm -o "$DIST_DIR"/lite.tzm "$DIST_DIR"/lite.tzb
+
+# Coverage gate: every point of the world must be inside at least one
+# polygon, or a query there returns no timezone. The check runs on the
+# integer grid of the files as shipped and fails the build on any gap.
+go run ./cmd/checkcoverage -top 5 "$DIST_DIR"/lite.tzb
+go run ./cmd/checkcoverage -top 5 "$DIST_DIR"/full.tzb
 
 echo "tzf-dist artifacts installed:"
 ls -l "$DIST_DIR"/lite.tzb "$DIST_DIR"/lite.tzm "$DIST_DIR"/full.tzb

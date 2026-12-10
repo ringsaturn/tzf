@@ -11,12 +11,25 @@ import (
 	"strconv"
 
 	"github.com/ringsaturn/orb"
-	"github.com/ringsaturn/orb/simplify"
 	pb "github.com/ringsaturn/tzf/v2/internal/model"
 	"github.com/tidwall/rtree"
 )
 
+// snapTolerance is how far off a neighbour's edge the source data may place
+// a vertex that is meant to lie on it: upstream rounds the coordinates of
+// each polygon to a 1e-6 degree grid separately.
 const snapTolerance = 1e-6
+
+// snapSpacingFactor scales the float32 spacing added to snapTolerance. The
+// pipeline stores coordinates as float32, which moves each one by up to half
+// the spacing between adjacent float32 values. For a vertex and the two ends
+// of an edge that adds up to at most sqrt(2) spacings of distance between
+// the vertex and the edge.
+const snapSpacingFactor = 1.5
+
+// maxSnapTolerance is the largest value snapToleranceFor returns for
+// coordinates within ±256 degrees, where the float32 spacing is 2^-16.
+const maxSnapTolerance = snapTolerance + snapSpacingFactor/65536
 
 // selfIntersectionMaxPoints is the maximum number of unique points in a
 // simplified ring for which the O(n²) self-intersection check is run.
@@ -99,6 +112,12 @@ type Stats struct {
 	SnappedRings            int
 	SnappedInsertedVertices int
 	FixedVertices           int
+	// TouchVertices counts the vertices fixed because another ring vertex
+	// has the same coordinates without sharing an edge there.
+	TouchVertices int
+	// ChordsRejected counts the chords within epsilon that Douglas-Peucker
+	// had to split because they would have passed over another vertex.
+	ChordsRejected          int
 	RingsNoFixed            int
 	RingsOneFixed           int
 	RingsMultiFixed         int
@@ -129,7 +148,7 @@ func (s Stats) String() string {
 	segmentReduction := percent(s.SegmentInputPoints-s.SegmentOutputPoints, s.SegmentInputPoints)
 	return fmt.Sprintf(
 		"topology_rings: total=%d no_fixed=%d one_fixed=%d multi_fixed=%d fallback=%d hole_escape=%d resimplified=%d\n"+
-			"topology_points: input=%d snapped_inserted=%d fallback_points=%d fixed_vertices=%d\n"+
+			"topology_points: input=%d snapped_inserted=%d fallback_points=%d fixed_vertices=%d touch_vertices=%d chords_rejected=%d\n"+
 			"topology_segments: total=%d shared=%d(%.2f%%) skipped_short=%d(%.2f%%) skipped_small=%d(%.2f%%) cache_hits=%d cache_misses=%d cache_hit_rate=%.2f%%\n"+
 			"topology_segment_points: input=%d output=%d reduction=%.2f%%\n"+
 			"topology_segment_length_buckets: le10=%d le25=%d le50=%d le100=%d gt100=%d",
@@ -144,6 +163,8 @@ func (s Stats) String() string {
 		s.SnappedInsertedVertices,
 		s.RingsFallbackPoints,
 		s.FixedVertices,
+		s.TouchVertices,
+		s.ChordsRejected,
 		s.Segments,
 		s.SharedSegments,
 		sharedPct,
@@ -190,6 +211,15 @@ func PrepareBaseline(input *pb.Timezones) *pb.Timezones {
 // baseline is useful for measuring simplification error because every retained
 // output vertex has an exact counterpart in it.
 func DoWithStatsAndBaseline(input *pb.Timezones, epsilon float64) (*pb.Timezones, *pb.Timezones, Stats) {
+	return simplifyTimezones(input, epsilon, true)
+}
+
+// simplifyTimezones is DoWithStatsAndBaseline with the consistency test of
+// Douglas-Peucker (consistent.go) switchable. With it, a ring can no longer
+// fold over itself or over its holes. The fallbacks below predate it and
+// stay as checks on the result; tests reach the ones it made unreachable by
+// switching it off.
+func simplifyTimezones(input *pb.Timezones, epsilon float64, consistent bool) (*pb.Timezones, *pb.Timezones, Stats) {
 	stats := Stats{}
 	if input == nil {
 		return nil, nil, stats
@@ -204,6 +234,11 @@ func DoWithStatsAndBaseline(input *pb.Timezones, epsilon float64) (*pb.Timezones
 	}
 	markSharedEdges(rings, edgeIndex)
 	markFixedVertices(rings, vertexIndex, &stats)
+	var vertices *vertexGrid
+	if consistent {
+		vertices = newVertexGrid(rings)
+		stats.TouchVertices = pinTouchingVertices(rings, vertices)
+	}
 	sharedCache := make(map[sharedSegmentKey][]*pb.Point)
 
 	// Rings are visited in a fixed order so that the first writer of every
@@ -228,7 +263,7 @@ func DoWithStatsAndBaseline(input *pb.Timezones, epsilon float64) (*pb.Timezones
 		}
 		var fallbacks []ringRef
 		for _, ref := range pending {
-			result, ok := simplifyRingChecked(rings[ref], epsilon, sharedCache, passStats)
+			result, ok := simplifyRingChecked(rings[ref], epsilon, vertices, sharedCache, passStats)
 			if !ok {
 				fallbacks = append(fallbacks, ref)
 				continue
@@ -268,8 +303,8 @@ func DoWithStatsAndBaseline(input *pb.Timezones, epsilon float64) (*pb.Timezones
 // because epsilon is large relative to the feature. The O(n²) intersection
 // check is skipped for large rings, which rarely self-intersect after
 // Douglas-Peucker.
-func simplifyRingChecked(ring *ringData, epsilon float64, sharedCache map[sharedSegmentKey][]*pb.Point, stats *Stats) ([]*pb.Point, bool) {
-	result := cleanRing(simplifyRing(ring, epsilon, sharedCache, stats))
+func simplifyRingChecked(ring *ringData, epsilon float64, vertices *vertexGrid, sharedCache map[sharedSegmentKey][]*pb.Point, stats *Stats) ([]*pb.Point, bool) {
+	result := cleanRing(simplifyRing(ring, epsilon, vertices, sharedCache, stats))
 	unique := ringUniquePoints(result)
 	switch {
 	case len(unique) < 3:
@@ -403,15 +438,102 @@ func prepareBaseline(input *pb.Timezones, stats *Stats) *pb.Timezones {
 	return output
 }
 
+// removeZeroLengthEdges removes the edges between adjacent vertices that are
+// one point by samePoint, the wrap-around included: exact duplicates, and
+// pairs under 1e-6 degrees apart, which upstream writes as two vertices and
+// float32 still tells apart below 16 degrees.
+//
+// Which vertex of such a pair survives must not depend on the ring. The two
+// rings along a border run in opposite directions; if each dropped the first
+// vertex of the pair in its own order, they would keep different vertices,
+// the border would no longer be shared and its two sides would differ by up
+// to 1e-6 degrees. So the vertices to merge are collected over all rings
+// first and every ring replaces them by the same representative.
 func removeZeroLengthEdges(input *pb.Timezones) {
-	for _, tz := range input.Timezones {
-		for _, poly := range tz.Polygons {
-			poly.Points = cleanRingRemoveZeroEdges(poly.Points)
-			for _, hole := range poly.Holes {
-				hole.Points = cleanRingRemoveZeroEdges(hole.Points)
+	// Merging can bring two vertices next to each other that are one point
+	// again, so repeat until none is left. Every round with something to
+	// merge reduces the number of distinct vertices.
+	for {
+		merged := nearDuplicateVertices(input)
+		for _, tz := range input.Timezones {
+			for _, poly := range tz.Polygons {
+				poly.Points = cleanRingRemoveZeroEdges(poly.Points, merged)
+				for _, hole := range poly.Holes {
+					hole.Points = cleanRingRemoveZeroEdges(hole.Points, merged)
+				}
+			}
+		}
+		if len(merged) == 0 {
+			return
+		}
+	}
+}
+
+// vertexCoord is a vertex exactly as stored. Unlike pointKey it keeps -180
+// and +180 apart: it names coordinates to write back into rings.
+type vertexCoord struct {
+	Lng, Lat float32
+}
+
+func (c vertexCoord) less(other vertexCoord) bool {
+	if c.Lng != other.Lng {
+		return c.Lng < other.Lng
+	}
+	return c.Lat < other.Lat
+}
+
+// nearDuplicateVertices maps every vertex that is adjacent, in some ring, to
+// a different vertex that is the same point by samePoint to the vertex that
+// stands in for it. Vertices linked through such pairs all get the same
+// representative, the smallest by longitude, then latitude. Representatives
+// themselves are not in the map.
+func nearDuplicateVertices(input *pb.Timezones) map[vertexCoord]vertexCoord {
+	parent := make(map[vertexCoord]vertexCoord)
+	find := func(c vertexCoord) vertexCoord {
+		for {
+			p, ok := parent[c]
+			if !ok || p == c {
+				return c
+			}
+			c = p
+		}
+	}
+	link := func(points []*pb.Point) {
+		unique := ringUniquePoints(points)
+		if len(unique) < 3 {
+			return
+		}
+		for i, point := range unique {
+			next := unique[(i+1)%len(unique)]
+			a := vertexCoord{Lng: point.Lng, Lat: point.Lat}
+			b := vertexCoord{Lng: next.Lng, Lat: next.Lat}
+			if a == b || !samePoint(point, next) {
+				continue
+			}
+			a, b = find(a), find(b)
+			switch {
+			case a == b:
+			case a.less(b):
+				parent[b] = a
+			default:
+				parent[a] = b
 			}
 		}
 	}
+	for _, tz := range input.Timezones {
+		for _, poly := range tz.Polygons {
+			link(poly.Points)
+			for _, hole := range poly.Holes {
+				link(hole.Points)
+			}
+		}
+	}
+
+	merged := make(map[vertexCoord]vertexCoord, len(parent))
+	for c := range parent {
+		merged[c] = find(c)
+	}
+	return merged
 }
 
 func normalizeWindings(input *pb.Timezones) {
@@ -461,6 +583,12 @@ func cleanRing(points []*pb.Point) []*pb.Point {
 	return closeRing(cleaned)
 }
 
+// snapVertices inserts into every ring edge the vertices of other rings that
+// lie on it, so that borders drawn with different vertex sets end up as
+// identical, shareable edges. "On it" is judged at the precision the
+// coordinates are stored at (snapToleranceFor): a junction vertex that only
+// float32 rounding moved off its neighbour's edge would otherwise leave a
+// sliver there, uncovered or covered twice, and stay unshared.
 func snapVertices(input *pb.Timezones, stats *Stats) {
 	// A single snapping pass is intentional. The source data is expected to be
 	// nearly aligned already, so inserting first-order T-junction vertices is
@@ -495,7 +623,7 @@ func snapVertices(input *pb.Timezones, stats *Stats) {
 
 	var vertexTree rtree.RTreeG[vertexRef]
 	for _, vertex := range allVertices {
-		box := pointBounds(vertex.Point)
+		box := pointBounds(vertex.Point, maxSnapTolerance)
 		vertexTree.Insert(box[0], box[1], vertex)
 	}
 
@@ -517,7 +645,7 @@ func snapVertices(input *pb.Timezones, stats *Stats) {
 				if _, ok := ringVertices[ref][key]; ok {
 					return true
 				}
-				ok, t := pointOnSegment(vertex.Point, from, to)
+				ok, t := pointNearSegment(vertex.Point, from, to, snapToleranceFor(vertex.Point, from, to))
 				if !ok || t <= 0 || t >= 1 {
 					return true
 				}
@@ -774,26 +902,34 @@ func markFixedVerticesInRing(ring *ringData, vertexIndex map[pointKey]map[ringRe
 	}
 }
 
-// cleanRingRemoveZeroEdges removes zero-length edges (adjacent identical
-// points, including the wrap-around between last and first) from an already
-// cleanRing-processed ring. This handles source data that has non-consecutive
-// duplicate vertices which cleanRing alone does not eliminate.
-func cleanRingRemoveZeroEdges(points []*pb.Point) []*pb.Point {
+// cleanRingRemoveZeroEdges replaces the ring's vertices listed in merged by
+// their representatives and drops every vertex equal to the one before it,
+// the wrap-around included. A ring nothing applies to is returned as it is,
+// as is one that would be left with fewer than three vertices.
+func cleanRingRemoveZeroEdges(points []*pb.Point, merged map[vertexCoord]vertexCoord) []*pb.Point {
 	unique := ringUniquePoints(points)
 	if len(unique) < 3 {
 		return points
 	}
-	if !ringHasZeroLengthEdge(unique) {
-		return points
-	}
+	changed := false
 	cleaned := make([]*pb.Point, 0, len(unique))
-	for i, p := range unique {
-		if !samePoint(p, unique[(i+1)%len(unique)]) {
-			cleaned = append(cleaned, clonePoint(p))
+	for _, point := range unique {
+		if to, ok := merged[vertexCoord{Lng: point.Lng, Lat: point.Lat}]; ok {
+			point = &pb.Point{Lng: to.Lng, Lat: to.Lat}
+			changed = true
 		}
+		if n := len(cleaned); n > 0 && cleaned[n-1].Lng == point.Lng && cleaned[n-1].Lat == point.Lat {
+			changed = true
+			continue
+		}
+		cleaned = append(cleaned, point)
 	}
-	if len(cleaned) < 3 {
-		return points // cannot fix, return as-is
+	for n := len(cleaned); n > 1 && cleaned[0].Lng == cleaned[n-1].Lng && cleaned[0].Lat == cleaned[n-1].Lat; n = len(cleaned) {
+		cleaned = cleaned[:n-1]
+		changed = true
+	}
+	if !changed || len(cleaned) < 3 {
+		return points
 	}
 	return closeRing(cleaned)
 }
@@ -848,9 +984,9 @@ func findCanonicalStart(points []*pb.Point) int {
 // and last vertex are preserved.
 type segmentFunc func(segment []*pb.Point, edges []edgeMeta) []*pb.Point
 
-func simplifyRing(ring *ringData, epsilon float64, sharedCache map[sharedSegmentKey][]*pb.Point, stats *Stats) []*pb.Point {
+func simplifyRing(ring *ringData, epsilon float64, vertices *vertexGrid, sharedCache map[sharedSegmentKey][]*pb.Point, stats *Stats) []*pb.Point {
 	return walkRingSegments(ring, stats, func(segment []*pb.Point, edges []edgeMeta) []*pb.Point {
-		return simplifySegment(segment, edges, epsilon, sharedCache, stats)
+		return simplifySegment(segment, edges, epsilon, vertices, sharedCache, stats)
 	})
 }
 
@@ -968,12 +1104,13 @@ func simplifySegment(
 	segment []*pb.Point,
 	segmentEdges []edgeMeta,
 	epsilon float64,
+	vertices *vertexGrid,
 	sharedCache map[sharedSegmentKey][]*pb.Point,
 	stats *Stats,
 ) []*pb.Point {
 	key, reversed, ok := sharedSegmentCacheKey(segment, segmentEdges)
 	if !ok {
-		return reduceSegment(segment, epsilon, false, stats)
+		return reduceSegment(segment, epsilon, vertices, false, stats)
 	}
 
 	if cached, exists := sharedCache[key]; exists {
@@ -990,7 +1127,7 @@ func simplifySegment(
 		stats.SharedCacheMisses++
 	}
 
-	reduced := reduceSegment(segment, epsilon, true, stats)
+	reduced := reduceSegment(segment, epsilon, vertices, true, stats)
 	if reversed {
 		sharedCache[key] = reverseOpenPath(reduced)
 		return reduced
@@ -1025,7 +1162,7 @@ func sharedSegmentCacheKey(
 // reduceSegment simplifies one open path and records its stats. Paths too
 // short to simplify (minSimplifyPoints) and paths below the resolution the
 // epsilon targets (belowResolutionFactor) are passed through unchanged.
-func reduceSegment(segment []*pb.Point, epsilon float64, shared bool, stats *Stats) []*pb.Point {
+func reduceSegment(segment []*pb.Point, epsilon float64, vertices *vertexGrid, shared bool, stats *Stats) []*pb.Point {
 	switch {
 	case len(segment) <= minSimplifyPoints:
 		if stats != nil {
@@ -1040,7 +1177,7 @@ func reduceSegment(segment []*pb.Point, epsilon float64, shared bool, stats *Sta
 		recordSegmentStats(stats, len(segment), len(segment), shared)
 		return clonePoints(segment)
 	}
-	reduced := simplifyOpenPath(segment, epsilon)
+	reduced := simplifyOpenPath(segment, epsilon, vertices, stats)
 	recordSegmentStats(stats, len(segment), len(reduced), shared)
 	return reduced
 }
@@ -1051,33 +1188,6 @@ func segmentBelowResolution(segment []*pb.Point, epsilon float64) bool {
 	limit := belowResolutionFactor * epsilon
 	b := ringBound(segment)
 	return b.Max[0]-b.Min[0] <= limit && b.Max[1]-b.Min[1] <= limit
-}
-
-func simplifyOpenPath(points []*pb.Point, epsilon float64) []*pb.Point {
-	if len(points) == 0 {
-		return nil
-	}
-	if len(points) <= minSimplifyPoints {
-		return clonePoints(points)
-	}
-
-	original := make(orb.LineString, 0, len(points))
-	for _, point := range points {
-		original = append(original, orb.Point{float64(point.Lng), float64(point.Lat)})
-	}
-	reduced := simplify.DouglasPeucker(epsilon).Simplify(original.Clone()).(orb.LineString)
-	if len(reduced) < 2 {
-		return clonePoints(points)
-	}
-
-	output := make([]*pb.Point, 0, len(reduced))
-	for _, point := range reduced {
-		output = append(output, &pb.Point{
-			Lng: float32(point.Lon()),
-			Lat: float32(point.Lat()),
-		})
-	}
-	return output
 }
 
 func recordSegmentStats(stats *Stats, inputPoints, outputPoints int, shared bool) {
@@ -1251,6 +1361,31 @@ func almostEqual(a, b float32) bool {
 }
 
 func pointOnSegment(point, from, to *pb.Point) (bool, float64) {
+	return pointNearSegment(point, from, to, snapTolerance)
+}
+
+// float32Spacing returns the distance from |v| to the next larger float32.
+func float32Spacing(v float32) float64 {
+	a := float32(math.Abs(float64(v)))
+	return float64(math.Nextafter32(a, float32(math.Inf(1))) - a)
+}
+
+// snapToleranceFor returns how far point may sit from the edge from→to and
+// still count as lying on it: the tolerance of the source grid plus the
+// float32 rounding of the three points, which grows with their magnitude
+// (the spacing is 1.2e-7 degrees at 1 degree and 1.5e-5 beyond 128).
+func snapToleranceFor(point, from, to *pb.Point) float64 {
+	spacing := 0.0
+	for _, p := range [...]*pb.Point{point, from, to} {
+		spacing = max(spacing, float32Spacing(float32(p.Lng)), float32Spacing(float32(p.Lat)))
+	}
+	return snapTolerance + snapSpacingFactor*spacing
+}
+
+// pointNearSegment reports whether point is within tolerance of the segment
+// from→to, and the position of its projection along the segment (0 at from,
+// 1 at to).
+func pointNearSegment(point, from, to *pb.Point, tolerance float64) (bool, float64) {
 	px := float64(point.Lng)
 	py := float64(point.Lat)
 	ax := float64(from.Lng)
@@ -1266,7 +1401,7 @@ func pointOnSegment(point, from, to *pb.Point) (bool, float64) {
 	}
 
 	t := ((px-ax)*dx + (py-ay)*dy) / segLen2
-	if t < -snapTolerance || t > 1+snapTolerance {
+	if t < -tolerance || t > 1+tolerance {
 		return false, t
 	}
 	if t < 0 {
@@ -1279,16 +1414,16 @@ func pointOnSegment(point, from, to *pb.Point) (bool, float64) {
 	projX := ax + t*dx
 	projY := ay + t*dy
 	dist2 := (projX-px)*(projX-px) + (projY-py)*(projY-py)
-	if dist2 > snapTolerance*snapTolerance {
+	if dist2 > tolerance*tolerance {
 		return false, t
 	}
 	return true, t
 }
 
-func pointBounds(point *pb.Point) [2][2]float64 {
+func pointBounds(point *pb.Point, margin float64) [2][2]float64 {
 	x := float64(point.Lng)
 	y := float64(point.Lat)
-	return [2][2]float64{{x - snapTolerance, y - snapTolerance}, {x + snapTolerance, y + snapTolerance}}
+	return [2][2]float64{{x - margin, y - margin}, {x + margin, y + margin}}
 }
 
 func segmentBounds(from, to *pb.Point) [2][2]float64 {

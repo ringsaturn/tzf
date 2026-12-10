@@ -33,4 +33,10 @@ parity:
 		-tzm $(DIST_DIR)/lite.tzm \
 		$(DEV_DIR)/combined-with-oceans.topology.compress.topo.gob $(DIST_DIR)/lite.tzb
 
-.PHONY: fmt test cover bench bench-memory parity
+# The pipeline and its gates (coverage, source parity) on the 5 most recent
+# upstream boundary releases, built in tmp/backtest; VERSIONS="2026f 2026d"
+# names the releases instead. Does not touch tmp/tzf-dist-dev or ../tzf-dist.
+backtest:
+	./scripts/backtest.sh $(VERSIONS)
+
+.PHONY: fmt test cover bench bench-memory parity backtest

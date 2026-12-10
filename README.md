@@ -335,6 +335,12 @@ Douglas-Peucker simplification (~85% point reduction) first, so they may not
 be perfectly accurate at some border areas; the deviation is bounded to
 ~111 m (see [Accuracy](#accuracy)).
 
+The simplifier keeps borders from crossing with a test after Saalfeld (1999),
+[Topologically Consistent Line Simplification with the Douglas-Peucker Algorithm](https://doi.org/10.1559/152304099782424901),
+*Cartography and Geographic Information Science* 26(1), 7–18. Where the
+implementation differs from the paper is listed in
+[`internal/topology/README.md`](./internal/topology/README.md#differences-from-saalfeld-1999).
+
 I have written an article about the history of tzf, its Rust port, and its Rust
 port's Python binding; you can view it
 [here](https://blog.ringsaturn.me/en/posts/2023-01-31-history-of-tzf/).
