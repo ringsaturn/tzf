@@ -9,9 +9,15 @@
 //	checkcoverage combined-with-oceans.topology.topo.gob          (TopoTimezones)
 //	checkcoverage combined-with-oceans.topology.compress.topo.gob (CompressedTopoTimezones)
 //	checkcoverage lite.tzb                                        (the shipped file, on its integer grid)
+//
+// With -geojson it also writes every region as a polygon, to look at on a
+// map next to the data:
+//
+//	checkcoverage -geojson regions.geojson lite.tzb
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +36,7 @@ func main() {
 	format := flag.String("format", "auto", "input format: auto (by file name), timezones, topo, compress-topo or tzb")
 	top := flag.Int("top", 20, "number of gaps and of overlapping zone sets to list, largest first; 0 lists all")
 	maxGapArea := flag.Float64("max-gap-area", 0, "total uncovered area in m² above which the exit status is 1; negative never fails")
+	geojson := flag.String("geojson", "", "file to write every gap and overlap to, as a GeoJSON FeatureCollection of polygons")
 	flag.Usage = func() {
 		_, _ = fmt.Fprintf(flag.CommandLine.Output(), "usage: %s [flags] <file.gob|file.tzb>\n", os.Args[0])
 		flag.PrintDefaults()
@@ -44,6 +51,12 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if *geojson != "" {
+		if err := writeGeoJSON(*geojson, report); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
 	}
 	gaps, overlaps := report.Gaps(), report.Overlaps()
 	fmt.Println(report)
@@ -120,6 +133,75 @@ func analyze(path, format string) (*coverage.Report, error) {
 		return coverage.AnalyzeScaled(coverage.FromExpanded(expanded), coverage.World.Scale(geom.I32Scale), geom.I32Scale), nil
 	}
 	return nil, fmt.Errorf("unknown format %q", format)
+}
+
+// The GeoJSON written by -geojson: one Polygon feature per region. Rings
+// follow RFC 7946, exterior counter-clockwise and holes clockwise, which is
+// how the report has them.
+type featureCollection struct {
+	Type     string    `json:"type"`
+	Features []feature `json:"features"`
+}
+
+type feature struct {
+	Type       string     `json:"type"`
+	Properties properties `json:"properties"`
+	Geometry   geometry   `json:"geometry"`
+}
+
+type properties struct {
+	// Kind is "gap" or "overlap".
+	Kind string `json:"kind"`
+	// Layers is the number of polygons covering the region.
+	Layers int `json:"layers"`
+	// Zones are the polygons found at At.
+	Zones []string `json:"zones"`
+	// AreaM2 is the area on the sphere in square metres.
+	AreaM2 float64 `json:"area_m2"`
+	// At is a point inside the region.
+	At [2]float64 `json:"at"`
+}
+
+type geometry struct {
+	Type        string         `json:"type"`
+	Coordinates [][][2]float64 `json:"coordinates"`
+}
+
+func toGeoJSON(report *coverage.Report) featureCollection {
+	collection := featureCollection{Type: "FeatureCollection", Features: make([]feature, 0, len(report.Regions))}
+	for _, region := range report.Regions {
+		kind := "overlap"
+		if region.Layers == 0 {
+			kind = "gap"
+		}
+		collection.Features = append(collection.Features, feature{
+			Type: "Feature",
+			Properties: properties{
+				Kind:   kind,
+				Layers: region.Layers,
+				Zones:  append([]string{}, region.Zones...),
+				AreaM2: region.Area,
+				At:     region.At,
+			},
+			Geometry: geometry{
+				Type:        "Polygon",
+				Coordinates: append([][][2]float64{region.Exterior}, region.Holes...),
+			},
+		})
+	}
+	return collection
+}
+
+func writeGeoJSON(path string, report *coverage.Report) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := json.NewEncoder(file).Encode(toGeoJSON(report)); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 // zoneSet sums the overlaps found between one set of zones.

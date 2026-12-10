@@ -320,18 +320,33 @@ Used by `reduce/compress.go` and `reduce/compress_topo.go`.
 ### `internal/coverage` and `internal/robust` Packages
 
 `coverage.Analyze(polygons, domain)` returns every region of the domain that
-no polygon covers (`Report.Gaps()`) and every region several cover
-(`Report.Overlaps()`), each with area (m² on the sphere and square degrees),
-bounding box, a point inside and the zones found at that point. The result
-is exact for the coordinates given: no sampling, no tolerance.
+no polygon covers (`Report.Gaps()`: the domain minus the union of the
+polygons) and every region several cover (`Report.Overlaps()`: the
+intersection of the polygons it names). Each `Region` is a polygon
+(`Exterior` counter-clockwise, `Holes` clockwise, both closed) with its area
+(m² on the sphere and square degrees), bounding box, a point inside and the
+zones found at that point. The result is exact for the coordinates given: no
+sampling, no tolerance.
 
-- Method: each ring edge is read with its polygon on the left; an edge two
-  rings traverse in opposite directions cancels. The remaining edges (1.3%
-  of full 2026f, 6% of lite) bound exactly the regions whose cover count is
-  not 1. They are cut into vertical slabs at every endpoint and crossing and
-  counted bottom-up per slab; comparisons use a float64 filter with a
-  `math/big.Rat` fallback, and `robust.Orient` is the exact orientation
-  predicate (Shewchuk error bound, `big.Rat` fallback).
+- Method (`arrangement.go`): each ring edge is read with its polygon on the
+  left; an edge two rings traverse in opposite directions cancels. The
+  remaining edges (1.3% of full 2026f, 6% of lite) bound exactly the regions
+  whose cover count is not 1. `subdivide` cuts them where they cross or
+  touch, `newGraph` builds the half-edge graph of the pieces and traces the
+  face boundaries, `graph.sweep` counts the faces slab by slab and sums
+  their areas, `graph.ring` returns a boundary's corners.
+- A crossing point keeps its rational coordinates (`vertex.x`/`y`,
+  `math/big.Rat`) until the rings are written. Rounding it earlier and
+  cutting again does not terminate: three borders within a float64 step of
+  each other are bent across one another by every rounded point. Orderings
+  use a float64 filter widened by the slope of the pieces
+  (`sweepEdge.slack`), with a `big.Rat` fallback.
+- A face has one cover count but can have several zone sets, where one
+  polygon lies over the border between two others. `graph.splitOverlaps`
+  puts the cancelled borders near overlap faces back as zero-weight pieces
+  and divides the faces by the zones found in them. The raw 2026f source has
+  121 overlap faces and 199 overlaps by zone set; the built files have 47
+  either way.
 - The domain is handled as one more polygon ("outside") whose hole is the
   domain, so an uncovered strip along the domain border is reported too.
 - The count is a winding sum. It equals what ray casting finds when rings
@@ -340,8 +355,13 @@ is exact for the coordinates given: no sampling, no tolerance.
   the tests require `Layers == len(Zones)` on random inputs.
 - `FromTimezones` takes model data; `FromExpanded` + `AnalyzeScaled` analyse
   a `.tzb` on its integer 1e-5 grid, the coordinates queries run on.
-- Cost on 2026f (Apple M3 Max, one run each): full `.topo.gob` 2.1 s
-  / 670 MB peak RSS, `full.tzb` 1.5 s / 360 MB, `lite.tzb` 0.2 s / 105 MB.
+- `robust.Orient` is the exact orientation predicate (Shewchuk error bound,
+  `big.Rat` fallback, also when a product underflows or overflows).
+- Tests: `geometry_test.go` checks rings on hand-built cases and against
+  point queries on random polygons, including borders one float32 step and
+  one float64 step apart.
+- Cost on 2026f (Apple M3 Max, one run each): full `.topo.gob` 2.2 s
+  / 627 MB peak RSS, `full.tzb` 1.8 s / 511 MB, `lite.tzb` 0.33 s / 157 MB.
 
 ### CLI Tools (`cmd/`)
 
@@ -355,7 +375,7 @@ is exact for the coordinates given: no sampling, no tolerance.
 | `preindextzpb` | `.topology.gob` | `.preindex.gob` | Tile pre-indexing |
 | `topo2embed` | `.compress.topo.gob` (+`-preindex .preindex.gob`) | `.tzb` / `.tzm` | Embedded binary encoder (`-profile e\|m`) |
 | `tzb2tzm` | `.tzb` | `.tzm` | pb-free transcode to the memory profile |
-| `checkcoverage` | any pipeline `.gob` or `.tzb` | report, exit status | Coverage gate: lists uncovered and multiply covered regions; exit 1 when uncovered area exceeds `-max-gap-area` (default 0) |
+| `checkcoverage` | any pipeline `.gob` or `.tzb` | report, exit status, optional GeoJSON | Coverage gate: lists uncovered and multiply covered regions; exit 1 when uncovered area exceeds `-max-gap-area` (default 0); `-geojson file` writes every region as a polygon |
 | `tzf` | — | — | CLI lookup over `NewDefaultFinder` |
 
 The `*tzpb` command names are a v1-era holdover (there is no protobuf in the
