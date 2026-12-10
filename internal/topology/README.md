@@ -254,11 +254,14 @@ The sample is TBB 2026f at `epsilon = 0.001`.
 ## Checking the result
 
 `internal/coverage` computes, from the polygon edges, every region that no
-polygon covers and every region that several cover, with area, position and
-the zones found there. `cmd/checkcoverage` runs it on any pipeline file
-(`Timezones`, `TopoTimezones`, `CompressedTopoTimezones` gob, or a `.tzb` on
-its integer grid) and exits with status 1 when the uncovered area exceeds
-`-max-gap-area` (default 0). `scripts/build-tzf-dist-dev.sh` runs it on the
+polygon covers and every region that several cover, each as a polygon with
+its area and the zones found there. `cmd/checkcoverage` runs it on any
+pipeline file (`Timezones`, `TopoTimezones`, `CompressedTopoTimezones` gob,
+or a `.tzb` on its integer grid) and exits with status 1 when the uncovered
+area exceeds `-max-gap-area` (default 0). With `-geojson regions.geojson` it
+also writes the regions as a GeoJSON FeatureCollection, one Polygon per
+region with the properties `kind` (`gap` or `overlap`), `layers`, `zones`,
+`area_m2` and `at`. `scripts/build-tzf-dist-dev.sh` runs the check on the
 built `lite.tzb` and `full.tzb`.
 
 ```
