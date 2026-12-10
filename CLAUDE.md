@@ -331,7 +331,7 @@ sampling, no tolerance.
 
 - Method (`arrangement.go`): each ring edge is read with its polygon on the
   left; an edge two rings traverse in opposite directions cancels. The
-  remaining edges (1.3% of full 2026f, 6% of lite) bound exactly the regions
+  remaining edges (1.3% of full 2026f, 1.4% of lite) bound exactly the regions
   whose cover count is not 1. `subdivide` cuts them where they cross or
   touch, `newGraph` builds the half-edge graph of the pieces and traces the
   face boundaries, `graph.sweep` counts the faces slab by slab and sums
@@ -362,7 +362,7 @@ sampling, no tolerance.
   point queries on random polygons, including borders one float32 step and
   one float64 step apart.
 - Cost on 2026f (Apple M3 Max, one run each): full `.topo.gob` 2.2 s
-  / 627 MB peak RSS, `full.tzb` 1.8 s / 511 MB, `lite.tzb` 0.33 s / 157 MB.
+  / 627 MB peak RSS, `full.tzb` 1.8 s / 511 MB, `lite.tzb` 0.18 s / 58 MB.
 
 ### CLI Tools (`cmd/`)
 
