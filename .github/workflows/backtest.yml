@@ -1,0 +1,96 @@
+name: backtest
+
+# Runs the data pipeline and its gates on the most recent upstream boundary
+# releases, one job per release: the coverage gate (cmd/checkcoverage, no
+# point of the world outside every polygon) and source parity of the built
+# files (internal/cmd/embedcompare). The ci workflow builds one release; a
+# change to the simplifier or another pipeline stage is checked here against
+# several.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "scripts/build-tzf-dist-dev.sh"
+      - "scripts/backtest.sh"
+      - ".github/workflows/backtest.yml"
+      - "go.mod"
+      - "go.sum"
+  push:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "scripts/build-tzf-dist-dev.sh"
+      - "scripts/backtest.sh"
+      - ".github/workflows/backtest.yml"
+      - "go.mod"
+      - "go.sum"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of most recent boundary releases to test"
+        required: false
+        default: "5"
+      versions:
+        description: "Releases to test instead, separated by spaces (e.g. 2026f 2026c)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backtest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.list.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve boundary releases
+        id: list
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COUNT: ${{ inputs.count || '5' }}
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          if [ -n "$VERSIONS" ]; then
+            LIST=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "$VERSIONS")
+          else
+            LIST=$(./scripts/backtest.sh --list "$COUNT")
+          fi
+          echo "versions=$LIST" >> "$GITHUB_OUTPUT"
+          echo "boundary releases: $LIST"
+
+  backtest:
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.versions.outputs.versions) }}
+    name: TBB ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # Builds the artifact set of this release in tmp/backtest, runs the
+      # coverage gate and the parity harness, and writes the statistics to
+      # the job summary. The release name goes through the environment, not
+      # into the script text.
+      - name: Build and check
+        env:
+          VERSION: ${{ matrix.version }}
+        run: ./scripts/backtest.sh "$VERSION"
