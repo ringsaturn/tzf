@@ -29,9 +29,9 @@ func BuildTopoTimezones(input *pb.Timezones) *pb.TopoTimezones {
 	snapVertices(normalized, nil)
 
 	// Build topology structures: shared edge detection and fixed-vertex marking.
-	rings, edgeIndex, vertexIndex := collectRings(normalized)
+	rings, edgeIndex := collectRings(normalized)
 	markSharedEdges(rings, edgeIndex)
-	markFixedVerticesForDedup(rings, vertexIndex)
+	markFixedVerticesForDedup(rings, vertexDegrees(edgeIndex))
 
 	// Decompose every ring into segments, building the shared edge library.
 	sharedEdges := make([]*pb.SharedEdge, 0)
@@ -108,7 +108,15 @@ func segmentizeRing(
 	// island) or a complete circular enclave whose entire boundary is shared
 	// with exactly one partner ring. Handle both via buildSegmentRef.
 	if len(fixedIndices) == 0 {
-		seg := buildSegmentRef(ring.Points, ring.Edges, edgeLibrary, sharedEdges)
+		if !isEntirelyShared(ring.Edges) {
+			seg := buildSegmentRef(ring.Points, ring.Edges, edgeLibrary, sharedEdges)
+			return []*pb.RingSegment{seg}
+		}
+		// The two rings of an enclave start wherever the source starts them.
+		// Both are read from the same vertex, as the simplifier does, so
+		// that they have one signature and the chain is stored once.
+		start := findCanonicalStart(unique)
+		seg := buildSegmentRef(openRingPath(unique, start), rotateEdges(ring.Edges, start), edgeLibrary, sharedEdges)
 		return []*pb.RingSegment{seg}
 	}
 

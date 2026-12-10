@@ -27,8 +27,8 @@
 // same on both sides and the pair cancels. In a tiling without gaps or
 // overlaps every edge cancels. The edges that remain bound exactly the
 // regions where the count is not one. They are a small part of the input:
-// 1.3% of the 8.3 million edges of the full TBB 2026f data, 6% of the 1.1
-// million edges of the simplified data.
+// 1.3% of the 8.3 million edges of the full TBB 2026f data, 1.4% of the
+// 0.96 million edges of the simplified data.
 //
 // The remaining edges are cut where they cross and where an end of one lies
 // inside another, so that the pieces meet only at their ends (subdivide).

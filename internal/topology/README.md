@@ -45,36 +45,42 @@ one and the border stays shared.
 
 ### 3. Shared edge detection
 
-`collectRings` decomposes every ring into directed edges and builds two indexes:
+`collectRings` decomposes every ring into directed edges and builds the edge
+index: each canonical edge key (endpoint pair sorted by coordinate) maps to
+every use of that edge by a ring.
 
-- **edge index** — maps each canonical edge key (endpoint pair sorted by
-  coordinate) to all rings that contain it.
-- **vertex index** — maps each point key to the set of rings it appears in.
-
-`markSharedEdges` then marks every edge that appears in exactly two different
-rings with opposite directions as *shared*, recording which ring is the partner.
+`markSharedEdges` then marks every edge that two or more different rings use
+as *shared*, in whichever direction each ring traverses it, and records the
+group of rings that use it (`ringGroup`). Two neighbouring zones use the
+edges of their border in opposite directions. Where polygons overlap on
+purpose a border has more users: the border of Xinjiang with Kazakhstan is
+an edge of Asia/Urumqi, of Asia/Shanghai, which contains Asia/Urumqi, and of
+Asia/Almaty. TBB 2026f has 61,224 edges with three or four users. An edge
+that one ring uses twice is left unshared.
 
 ### 4. Fixed vertex marking
 
 `markFixedVertices` identifies vertices that must not move during
-simplification. A vertex is fixed only if it is a true topological node:
+simplification:
 
 | Condition | Meaning |
 |---|---|
-| `prev.Shared != next.Shared` | Transition between shared and non-shared edges — this is a chain endpoint. |
-| Both shared, different partners | Junction between two distinct shared chains. |
-| `len(vertexIndex[v]) > 2` | Three or more rings meet here — a multi-way junction. |
+| `prev.Shared != next.Shared` | Transition between shared and non-shared edges: the end of a chain. |
+| Both shared, different groups | The set of rings that use the border changes here. |
+| `degrees[v] > 2` | Edges lead from the vertex to three or more other vertices: a node of the map. |
 
-Vertices that are interior to a single shared chain (both neighbours are shared
-with the same partner) are intentionally **not** fixed. Marking them would
-fragment the chain into many tiny segments and leave Douglas-Peucker with
-nothing to compress.
+A vertex inside a shared chain (both of its edges are shared by the same
+group of rings) stays free, whatever the size of the group. Fixing it would
+cut the chain into single edges and leave Douglas-Peucker nothing to remove.
+The number of rings at a vertex is no criterion for that reason: along a
+border that three rings follow, every vertex has three rings. TBB 2026f has
+183,570 such vertices, most of them on the border of Xinjiang.
 
-The simplification path fixes one more kind of vertex
-(`pinTouchingVertices`): a vertex whose coordinates another ring vertex has
-as well, without the two being partners in a shared chain. Two rings meet in
-that point, or one ring meets itself, with no shared edge. TBB 2026f has 8
-such vertices.
+Two rings that meet in one point without sharing an edge make that point a
+node (8 ring vertices on TBB 2026f). The simplification path has one more
+check (`pinTouchingVertices`) for a vertex that is no node and still shares
+its coordinates with a ring vertex outside its chain, which happens where a
+ring runs along one of its own edges a second time. TBB 2026f has none.
 
 ### 5. Simplification
 
@@ -88,11 +94,11 @@ simplifies each segment:
   consecutive fixed vertices. Each segment is passed to `simplifySegment`.
 
 `simplifySegment` checks whether a segment is fully shared (all edges belong
-to the same partner ring). If so, a canonical key is computed from the segment
-coordinates and looked up in `sharedCache`. The first ring to process the
-segment stores the result; the partner ring retrieves it and reverses the
-point order if necessary. This guarantees both sides of a shared boundary use
-identical simplified coordinates.
+to the same group of rings). If so, a canonical key is computed from the
+segment coordinates and looked up in `sharedCache`. The first ring to process
+the segment stores the result; the other rings of the group retrieve it and
+reverse the point order if necessary. This guarantees that every ring along
+a shared boundary uses identical simplified coordinates.
 
 #### Topological consistency
 
@@ -123,7 +129,7 @@ on the same prepared source:
 
 | | Plain Douglas-Peucker | With the consistency test |
 |---|---|---|
-| Output points | 1,128,036 | 1,128,625 |
+| Output points | 965,881 | 966,460 |
 | Chords rejected | 0 | 550 |
 | Crossing edge pairs in the output | 129 | 0 |
 | Uncovered regions (`checkcoverage`) | 17, 36,076 m² in total | 0 |
@@ -146,11 +152,12 @@ the simplifier receives on TBB 2026f and how each case is handled.
 | A vertex lies on a neighbour's edge without being a vertex there | 221 vertices | Inserted before the analysis (`snapVertices`), with a tolerance that follows the float32 spacing. |
 | Adjacent vertices are the same point within 1e-6° | not counted | Merged with one choice for all rings (`nearDuplicateVertices`). |
 | Areas no polygon covers, in the float32 data before snapping | 90 regions, 533,895 m² in total | None remain after the two steps above. |
-| Rings meet in one point without sharing an edge | 8 ring vertices | Fixed before simplification (`pinTouchingVertices`). |
+| A border is stored in three or four rings, where one zone lies inside another along their border with a third | 61,224 edges, 183,570 ring vertices | The rings form one group. The chain is simplified once for all of them and stored once. |
+| Rings meet in one point without sharing an edge | 8 ring vertices | Fixed as nodes: edges lead from such a point to four other vertices (`markFixedVertices`). |
 | Polygons overlap on purpose | 49 regions; upstream lists 26 zone pairs in `expectedZoneOverlaps.json` | The two borders are separate lines, in places a few metres apart, which is closer than epsilon. Each is tested against the source vertices of the other. |
 | Edges cross | 2 pairs | Left as they are. Simplification adds no crossing. |
 | A vertex lies exactly on a neighbour's straight border (the meridians that bound the ocean zones) | not counted | A vertex on the chord counts as a conflict, and the predicates are exact. |
-| Features are smaller than epsilon (building outlines used as enclaves) | 126 segments left unsimplified, 54 rings restored to source | `belowResolutionFactor` and the fallbacks below. A restored ring is the source ring, which the chords of the other rings were tested against. |
+| Features are smaller than epsilon (building outlines used as enclaves) | 127 segments left unsimplified, 54 rings restored to source | `belowResolutionFactor` and the fallbacks below. A restored ring is the source ring, which the chords of the other rings were tested against. |
 
 The test itself differs from the paper as follows.
 
@@ -243,10 +250,10 @@ if err := topology.Validate(output); err != nil { ... }
 
 ```
 topology_rings: total=2148 no_fixed=1527 one_fixed=4 multi_fixed=613 fallback=54 hole_escape=0 resimplified=37
-topology_points: input=8293004 snapped_inserted=221 fallback_points=8736 fixed_vertices=187218 touch_vertices=8 chords_rejected=550
-topology_segments: total=188749 shared=4906(2.60%) skipped_short=184045(97.51%) skipped_small=126(0.07%) ...
-topology_segment_points: input=8481741 output=1304992 reduction=84.61%
-topology_segment_length_buckets: le10=184595 le25=380 le50=375 le100=491 gt100=2908
+topology_points: input=8293004 snapped_inserted=221 fallback_points=8736 fixed_vertices=3666 touch_vertices=0 chords_rejected=550
+topology_segments: total=5189 shared=5012(96.59%) skipped_short=392(7.55%) skipped_small=127(2.45%) ...
+topology_segment_points: input=8298181 output=959267 reduction=88.44%
+topology_segment_length_buckets: le10=991 le25=376 le50=378 le100=497 gt100=2947
 ```
 
 The sample is TBB 2026f at `epsilon = 0.001`.
@@ -266,7 +273,7 @@ built `lite.tzb` and `full.tzb`.
 
 ```
 $ go run ./cmd/checkcoverage lite.tzb
-coverage: edges=1126384 unpaired=67130 gaps=0 (0 m²) overlaps=47 (1.67623e+12 m²)
+coverage: edges=964240 unpaired=13092 gaps=0 (0 m²) overlaps=47 (1.67622e+12 m²)
 ```
 
 The overlaps are the areas upstream assigns to two zones on purpose

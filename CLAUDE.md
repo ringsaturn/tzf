@@ -254,21 +254,22 @@ the pb artifacts and the v1 data line is frozen (decision 2026-08-28).
 
 The topology-aware simplification engine. Key files:
 
-- **`topology.go`** — `DoWithStats(input, epsilon)` is the main entry point. Pipeline: normalize coordinates → fix winding order → remove zero-length edges → snap T-junction vertices → collect rings + edge/vertex indices → mark shared edges → mark fixed vertices → pin touching vertices → simplify each ring using topologically consistent Douglas-Peucker with a shared-segment cache → validate fallbacks. `simplifyTimezones(input, epsilon, consistent)` is the implementation; `consistent=false` is plain Douglas-Peucker and exists for tests.
+- **`topology.go`** — `DoWithStats(input, epsilon)` is the main entry point. Pipeline: normalize coordinates → fix winding order → remove zero-length edges → snap T-junction vertices → collect rings + edge index → mark shared edges → mark fixed vertices → pin touching vertices → simplify each ring using topologically consistent Douglas-Peucker with a shared-segment cache → validate fallbacks. `simplifyTimezones(input, epsilon, consistent)` is the implementation; `consistent=false` is plain Douglas-Peucker and exists for tests.
 - **`consistent.go`** — the Saalfeld-style consistency test: `simplifyOpenPath` (Douglas-Peucker, same arithmetic and tie-breaking as the orb library's), `vertexGrid` (all source vertices in latitude rows), `chordBlocked` / `enclosed` (exact predicates from `internal/robust`), `pinTouchingVertices`. Reference: Alan Saalfeld (1999), "Topologically Consistent Line Simplification with the Douglas-Peucker Algorithm", Cartography and Geographic Information Science 26(1), 7–18, https://doi.org/10.1559/152304099782424901. The differences from the paper are documented in one place, `internal/topology/README.md` ("Differences from Saalfeld (1999)"); other documents link to it.
-- **`dedup.go`** — `BuildTopoTimezones` / `DecodeTopoTimezones`: converts flat `Timezones` into the `TopoTimezones` shared-edge format. Uses `markFixedVerticesForDedup` (stricter than the simplification variant) to split rings at shared/non-shared boundaries.
+- **`dedup.go`** — `BuildTopoTimezones` / `DecodeTopoTimezones`: converts flat `Timezones` into the `TopoTimezones` shared-edge format. Uses `markFixedVerticesForDedup` (the same predicate as the simplifier's) to split rings at the ends of shared chains; a chain is stored once and referenced by every ring that follows it.
 - **`validate.go`** — `Validate` / `MustValidateForReduction`: geometry checks (winding, closure, self-intersection, zero-length edges). `ReductionValidateOptions` disables same-direction shared edge checks for disputed-territory data.
 
 **Critical invariants:**
 - `normalizeWindings` must be called *before* `snapVertices` and topology analysis so adjacent rings traverse shared boundaries in opposite directions.
 - `removeZeroLengthEdges` must run before `collectRings`; source data can contain rings where adjacent (or wrap-around) points are identical, which breaks shared-edge detection.
-- `markFixedVertices` (simplification) only fixes 3+-ring junction vertices. `markFixedVerticesForDedup` also fixes shared↔non-shared transitions.
-- Enclave rings (hole whose shape = another timezone's exterior) are detected by `isEntirelyShared`; both partner rings rotate to the lexicographically smallest vertex (`findCanonicalStart`) before entering the shared-segment cache, ensuring identical simplification results.
+- `markSharedEdges` marks an edge shared when two or more different rings use it, in any direction, and records the set of rings (`edgeMeta.Group`, a `*ringGroup` compared by pointer). A border can have three or four users where polygons overlap on purpose: the Xinjiang border belongs to Asia/Urumqi, Asia/Shanghai and the neighbouring zone (61,224 such edges on 2026f). An edge one ring uses twice stays unshared.
+- `markFixedVertices` and `markFixedVerticesForDedup` share one predicate (`markFixedVerticesInRing`): a vertex is fixed at a shared↔non-shared transition, where the group changes, or where it is a node (`vertexDegrees`: edges lead to three or more other vertices). The number of rings at a vertex is not a criterion; fixing every vertex with three rings left 183,570 vertices of 2026f unsimplified (16% of the lite points, Asia/Urumqi's ring 92% fixed) and stored each of those edges once per ring.
+- Enclave rings (hole whose shape = another timezone's exterior) are detected by `isEntirelyShared`; all rings of the group rotate to the lexicographically smallest vertex (`findCanonicalStart`) before entering the shared-segment cache and before `segmentizeRing` keys the chain, so the simplification results are identical and the chain is stored once (in full data the source starts the two rings at different vertices).
 - Simplified rings failing `hasSelfIntersection` (≤100 pts, O(n²)) or `ringHasZeroLengthEdge` fall back to the original unmodified input ring via `getOriginalRing`.
 - `snapVertices` judges "vertex on a neighbour's edge" at the precision the coordinates are stored at (`snapToleranceFor`: 1e-6 plus 1.5 float32 spacings, 2.4e-5° beyond 128°). The model stores float32, which moves a junction vertex off the edge by more than the fixed 1e-6 at high longitudes; an unsnapped junction leaves a sliver that is uncovered or covered twice.
 - `removeZeroLengthEdges` merges near-duplicate vertices (adjacent, under 1e-6° apart) through one global map (`nearDuplicateVertices`), so every ring keeps the same survivor. Dropping by ring order made the two rings along a border keep different vertices and unshared the border.
 - A chord within epsilon is accepted only when the closed region between the source stretch and the chord contains no source vertex other than the stretch's own (`chordBlocked`); a rejected chord is split at its furthest vertex. The test runs against source vertices, never against simplified neighbours, so the result is independent of ring order and both rings of a shared chain still get one cached result. Simplified borders therefore cross only where source borders cross, and simplification cannot turn a covered area into an uncovered one (TBB 2026f, epsilon 0.001: 550 chords rejected, 0 crossing edge pairs, 0 gaps; plain Douglas-Peucker leaves 129 pairs and 17 gaps). Regression tests: `coverage_test.go`, `consistent_test.go`, `TestDo_ExteriorKeepsBumpAroundHole`; each fails with `consistent=false`.
-- `pinTouchingVertices` runs after `markFixedVertices`, simplification path only. It fixes vertices whose coordinates another ring vertex has without being its shared-chain partner (two rings meeting in a point with no shared edge; 8 on 2026f). `chordBlocked` treats a stretch's own coordinates as part of the path, which is only correct when no other ring passes through them.
+- `pinTouchingVertices` runs after `markFixedVertices`, simplification path only. It fixes vertices that are no node and still share their coordinates with a ring vertex outside their shared chain: a ring running along one of its own edges twice (0 on 2026f). Two rings meeting in a point with no shared edge make a node, fixed by `markFixedVertices` (8 on 2026f). `chordBlocked` treats a stretch's own coordinates as part of the path, which is only correct when no other ring passes through them.
 - `escapedHoleRings` and the self-intersection fallback remain as checks on the result. With the consistency test an exterior cannot pass over its holes' vertices, so the hole-escape tests run `simplifyTimezones(..., false)` to reach that code.
 
 ### `internal/reduce` Package
@@ -330,7 +331,7 @@ sampling, no tolerance.
 
 - Method (`arrangement.go`): each ring edge is read with its polygon on the
   left; an edge two rings traverse in opposite directions cancels. The
-  remaining edges (1.3% of full 2026f, 6% of lite) bound exactly the regions
+  remaining edges (1.3% of full 2026f, 1.4% of lite) bound exactly the regions
   whose cover count is not 1. `subdivide` cuts them where they cross or
   touch, `newGraph` builds the half-edge graph of the pieces and traces the
   face boundaries, `graph.sweep` counts the faces slab by slab and sums
@@ -361,7 +362,7 @@ sampling, no tolerance.
   point queries on random polygons, including borders one float32 step and
   one float64 step apart.
 - Cost on 2026f (Apple M3 Max, one run each): full `.topo.gob` 2.2 s
-  / 627 MB peak RSS, `full.tzb` 1.8 s / 511 MB, `lite.tzb` 0.33 s / 157 MB.
+  / 627 MB peak RSS, `full.tzb` 1.8 s / 511 MB, `lite.tzb` 0.18 s / 58 MB.
 
 ### CLI Tools (`cmd/`)
 

@@ -173,12 +173,17 @@ func (g *vertexGrid) search(minLng, minLat, maxLng, maxLat float32, fn func(vert
 
 // pinTouchingVertices fixes the vertices that share their coordinates with
 // a ring vertex they are not paired with, and returns how many it fixed. A
-// vertex inside a shared chain is paired with its partner ring's; any other
-// vertex is expected to be alone at its coordinates. Where that is not so,
-// two rings touch in a point, or one ring touches itself, without sharing an
-// edge there (TBB 2026f has 8 such vertices), and the vertex must be kept:
-// the consistency test below treats a path's own vertices as part of the
-// path, which is only correct when no other ring passes through them.
+// vertex inside a shared chain is paired with one vertex of every other ring
+// of its group; any other vertex is expected to be alone at its coordinates.
+// Where that is not so, the vertex must be kept: the consistency test below
+// treats a path's own vertices as part of the path, which is only correct
+// when no other ring passes through them.
+//
+// Two rings that meet in a point without sharing an edge make that point a
+// node, which markFixedVertices has fixed already (TBB 2026f has 8 such
+// vertices). What is left for this function is a ring that runs along one
+// of its own edges a second time: such an edge is not marked as shared, and
+// its vertices are no nodes.
 func pinTouchingVertices(rings map[ringRef]*ringData, vertices *vertexGrid) int {
 	pinned := 0
 	for _, ring := range rings {
@@ -192,8 +197,8 @@ func pinTouchingVertices(rings map[ringRef]*ringData, vertices *vertexGrid) int 
 				continue
 			}
 			expected := 1
-			if ring.Edges[(idx-1+n)%n].Shared && ring.Edges[idx].Shared {
-				expected = 2
+			if prev, next := ring.Edges[(idx-1+n)%n], ring.Edges[idx]; prev.Shared && next.Shared && next.Group != nil {
+				expected = len(next.Group.Rings)
 			}
 			if vertices.usesOf(point) > expected {
 				ring.Fixed[idx] = struct{}{}
