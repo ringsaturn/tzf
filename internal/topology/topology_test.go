@@ -365,11 +365,10 @@ func subdividedSquareRing(minLng, minLat, size float32, stepsPerEdge int) []*pb.
 	return lineToRing(coords)
 }
 
-func TestDo_RestoresExteriorWhenHoleEscapes(t *testing.T) {
-	// The exterior's bump at (1, 1.4) is within epsilon of the (2,1)-(0,1)
-	// edge, so Douglas-Peucker drops it; the tiny hole living in that bump
-	// falls back to its source shape and would end up outside the exterior.
-	input := &pb.Timezones{
+// bumpedWithHole is a polygon whose bump at (1, 1.4) is within 0.45 of the
+// (2,1)-(0,1) edge, with a small hole inside the bump.
+func bumpedWithHole() *pb.Timezones {
+	return &pb.Timezones{
 		Version: "test",
 		Timezones: []*pb.Timezone{
 			{
@@ -389,8 +388,43 @@ func TestDo_RestoresExteriorWhenHoleEscapes(t *testing.T) {
 			},
 		},
 	}
+}
 
+// TestDo_ExteriorKeepsBumpAroundHole: the chord that would flatten the bump
+// has the hole's vertices between it and the bump, so the consistency test
+// rejects it. The exterior keeps the bump, the hole stays inside, and no
+// ring has to be restored.
+func TestDo_ExteriorKeepsBumpAroundHole(t *testing.T) {
+	input := bumpedWithHole()
 	output, stats := DoWithStats(input, 0.45)
+	if err := Validate(output); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+	if stats.ChordsRejected == 0 {
+		t.Fatalf("ChordsRejected = 0, want the chord under the bump rejected")
+	}
+	if stats.RingsFallbackHoleEscape != 0 || stats.RingsResimplified != 0 {
+		t.Fatalf("hole_escape=%d resimplified=%d, want no ring restored", stats.RingsFallbackHoleEscape, stats.RingsResimplified)
+	}
+	poly := output.Timezones[0].Polygons[0]
+	if !ringHasVertex(poly.Points, 1, 1.4) {
+		t.Fatalf("exterior lost its bump: %s", formatRing(poly.Points))
+	}
+	if len(poly.Holes) != 1 || !boundContains(ringBound(poly.Points), ringBound(poly.Holes[0].Points)) {
+		t.Fatalf("hole is not inside the exterior %s", formatRing(poly.Points))
+	}
+	requireSameFaces(t, input, output)
+}
+
+func TestDo_RestoresExteriorWhenHoleEscapes(t *testing.T) {
+	// The exterior's bump at (1, 1.4) is within epsilon of the (2,1)-(0,1)
+	// edge, so plain Douglas-Peucker drops it; the tiny hole living in that
+	// bump falls back to its source shape and would end up outside the
+	// exterior. The consistency test prevents this (see the test above), so
+	// it is switched off here to reach the restore path.
+	input := bumpedWithHole()
+
+	output, _, stats := simplifyTimezones(input, 0.45, false)
 	if err := Validate(output); err != nil {
 		t.Fatalf("Validate returned error: %v", err)
 	}
@@ -417,6 +451,8 @@ func TestDo_RestoredExteriorPinsSharedBorder(t *testing.T) {
 	// flattens the chain to its endpoints on both sides, the tiny hole in the
 	// bump falls back and escapes; the restored Bumped exterior must pull Top
 	// back onto the source chain instead of leaving it the straight edge.
+	// Plain Douglas-Peucker is used to reach the restore path: with the
+	// consistency test the chain is not flattened in the first place.
 	input := &pb.Timezones{
 		Version: "test",
 		Timezones: []*pb.Timezone{
@@ -462,7 +498,7 @@ func TestDo_RestoredExteriorPinsSharedBorder(t *testing.T) {
 		},
 	}
 
-	output, stats := DoWithStats(input, 0.45)
+	output, _, stats := simplifyTimezones(input, 0.45, false)
 	if err := Validate(output); err != nil {
 		t.Fatalf("Validate returned error: %v", err)
 	}
