@@ -78,6 +78,26 @@ TZF_PARITY_TOPO=... TZF_PARITY_PREINDEX=... go test -v -run TestName ./internal/
 
 Key tools required: `golangci-lint`.
 
+### Releases
+
+A release is an annotated tag on `main`; the Go module proxy serves the
+version from the tag:
+
+```bash
+git tag -a v2.3.2 -m "v2.3.2: <what the release changes>"
+git push origin v2.3.2
+```
+
+The `release` workflow then creates the GitHub Release through
+`scripts/github-release.sh`. The notes are the tag message followed by
+GitHub's generated list of pull requests merged since the previous tag. A tag
+with a suffix (`v2.4.0-beta.1`) becomes a pre-release, and only the highest
+stable version is marked "Latest". A pushed tag runs the workflow file of the
+tagged commit, so for a tag on a commit without it (the v1 branch) run the
+workflow by hand from `main` with the tag as input.
+`DRY_RUN=1 scripts/github-release.sh <tag>` prints the notes and creates
+nothing.
+
 ## v2 Public Surface
 
 Exactly five constructors, all returning `F`; no `Option`, no exported
